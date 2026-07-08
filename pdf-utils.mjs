@@ -145,7 +145,7 @@ async function generarListaHtml(urls, failures = []) {
   return html;
 }
 
-export async function generarCombinado(urls, outputDir, onProgress = null) {
+export async function generarCombinado(urls, outputDir, onProgress) {
   await mkdir(outputDir, { recursive: true });
 
   const total = urls.length;
@@ -153,13 +153,14 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
   const individualDir = join(outputDir, `temp-${timestamp}`);
   await mkdir(individualDir, { recursive: true });
 
+  const emit = onProgress && typeof onProgress === 'function' ? onProgress : null;
+
   if (total === 0) {
     try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
     const result = { path: null, total: 0, succeeded: 0, failed: 0, failures: [] };
-    if (onProgress) onProgress({ type: 'merge-done', ...result });
+    if (emit) emit({ type: 'merge-done', ...result });
     return result;
   }
-
   const pdfs = [];
   const failures = [];
   let urlOkCount = 0;
@@ -167,14 +168,14 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
   for (let i = 0; i < total; i++) {
     const url = typeof urls[i] === 'string' ? urls[i] : urls[i].link || urls[i].url;
     const pdfPath = join(individualDir, `guia-${i + 1}.pdf`);
-    const ref = extraerRef(urls[i]) || `Guía ${i + 1}`;
+    const ref = extraerRef(urls[i]) || url.match(/id_guia=(\d+)/)?.[1] || `Guía ${i + 1}`;
 
-    if (onProgress) onProgress({ type: 'fetch-start', url, index: i + 1, total, ref });
+    if (emit) emit({ type: 'fetch-start', url, index: i + 1, total, ref });
 
     try {
       await fetchPdfWithRetry(url, pdfPath, 5, 9000, (attempt, maxAttempts, err) => {
-        if (onProgress) {
-          onProgress({
+        if (emit) {
+          emit({
             type: 'fetch-attempt',
             url,
             index: i + 1,
@@ -189,14 +190,22 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
       });
       pdfs.push(pdfPath);
       urlOkCount++;
-      if (onProgress) onProgress({ type: 'fetch-ok', url, index: i + 1, total, ref });
+      if (emit) {
+        emit({ type: 'fetch-ok', url, index: i + 1, total, ref });
+      } else {
+        console.log(`  PDF ${i + 1}/${total}: OK`);
+      }
     } catch (err) {
       failures.push({ index: i, url, ref, error: err.message });
-      if (onProgress) onProgress({ type: 'fetch-skip', url, index: i + 1, total, ref, error: err.message });
+      if (emit) {
+        emit({ type: 'fetch-skip', url, index: i + 1, total, ref, error: err.message });
+      } else {
+        console.warn(`  PDF ${i + 1}/${total}: omitido tras 5 intentos — ${err.message}`);
+      }
     }
   }
 
-  if (onProgress) onProgress({ type: 'merge-start', totalPages: pdfs.length, total, failures: failures.length });
+  if (emit) emit({ type: 'merge-start', totalPages: pdfs.length, total, failures: failures.length });
 
   const listaHtml = await generarListaHtml(urls, failures);
   const listaPath = join(individualDir, '00-indice.pdf');
@@ -210,7 +219,7 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
   if (pdfs.length <= 1 && failures.length === total) {
     try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
     const result = { path: null, total, succeeded: 0, failed: total, failures: failures.map(f => f.ref) };
-    if (onProgress) onProgress({ type: 'merge-done', ...result });
+    if (emit) emit({ type: 'merge-done', ...result });
     return result;
   }
 
@@ -221,6 +230,6 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
   try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
 
   const result = { path: outputPath, total, succeeded: urlOkCount, failed: failures.length, failures: failures.map(f => f.ref) };
-  if (onProgress) onProgress({ type: 'merge-done', ...result });
+  if (emit) emit({ type: 'merge-done', ...result });
   return result;
 }
