@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const API_URL = 'http://192.168.0.14:3020';
-const PUERTO = 9001;
+const PUERTO = parseInt(process.env.PUERTO, 10) || 9001;
 const CONCURRENCY_DEFAULT = 2;
 const OUTPUT_DIR = path.join(__dirname, 'output');
 
@@ -468,10 +468,16 @@ const server = http.createServer((req, res) => {
           if (job.combinarPdf && job.links.length > 0) {
             try {
               const { generarCombinado } = await import('./pdf-utils.mjs');
-              const absPath = await generarCombinado(job.links, OUTPUT_DIR);
-              completeMsg.pdfPath = '/output/' + path.basename(absPath);
+              const result = await generarCombinado(job.links, OUTPUT_DIR, (p) => {
+                job.enviar({ type: 'combine-progress', ...p });
+              });
+              if (result.path) {
+                completeMsg.pdfPath = '/output/' + path.basename(result.path);
+              }
+              completeMsg.combineStats = { total: result.total, succeeded: result.succeeded, failed: result.failed, failures: result.failures };
             } catch (e) {
               console.error('Error generando PDF combinado:', e.message);
+              job.enviar({ type: 'combine-progress', subtype: 'error', message: e.message });
             }
           }
 
