@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const args = parseArgs({
   options: {
@@ -9,6 +13,8 @@ const args = parseArgs({
     'generate-only': { type: 'boolean', default: false },
     'no-open': { type: 'boolean', default: false },
     'file': { type: 'string' },
+    'combine-pdf': { type: 'boolean', default: false },
+    'output-dir': { type: 'string' },
   },
   allowPositionals: true,
 });
@@ -17,6 +23,8 @@ const API_URL = args.values['api-url'].replace(/\/$/, '');
 const CONCURRENCY = parseInt(args.values['concurrency']) || 2;
 const GENERATE_ONLY = args.values['generate-only'];
 const NO_OPEN = args.values['no-open'];
+const COMBINE_PDF = args.values['combine-pdf'];
+const OUTPUT_DIR = args.values['output-dir'] || join(__dirname, 'output');
 
 function extraerPares(lista) {
   const pares = [];
@@ -176,7 +184,7 @@ async function processQueue(facturas, concurrency) {
   return stats;
 }
 
-function mostrarResumen(stats, inicioMs) {
+function mostrarResumen(stats, inicioMs, pdfPath) {
   const elapsed = ((Date.now() - inicioMs) / 1000).toFixed(1);
   console.log('');
   console.log('═══════════════════════════════════════');
@@ -191,7 +199,18 @@ function mostrarResumen(stats, inicioMs) {
     }
   }
   console.log(`  Tiempo: ${elapsed}s`);
-  console.log(`  ${stats.links.length} PDFs listos`);
+  console.log(`  ${stats.links.length} guías generadas`);
+  if (pdfPath) {
+    console.log(`  PDF combinado: ${pdfPath}`);
+  }
+  if (stats.links.length > 0 && !pdfPath) {
+    console.log('');
+    console.log('  ENLACES SICM:');
+    for (const l of stats.links) {
+      const url = typeof l === 'string' ? l : l.link;
+      console.log(`    ${url}`);
+    }
+  }
   console.log('═══════════════════════════════════════');
 }
 
@@ -209,6 +228,8 @@ async function main() {
     console.error('    --generate-only        Solo generar, no aprobar');
     console.error('    --no-open              No abrir navegador al final');
     console.error('    --file <path>          Leer facturas de un archivo');
+    console.error('    --combine-pdf          Combinar guías en un solo PDF (requiere wkhtmltopdf)');
+    console.error('    --output-dir <path>    Directorio para PDFs (default: ./output)');
     process.exit(1);
   }
 
@@ -218,9 +239,28 @@ async function main() {
 
   const inicioMs = Date.now();
   const stats = await processQueue(facturas, CONCURRENCY);
-  mostrarResumen(stats, inicioMs);
 
-  if (stats.links.length > 0 && !NO_OPEN) {
+  let pdfPath = null;
+
+  if (COMBINE_PDF && stats.links.length > 0) {
+    console.log('');
+    console.log('Generando PDF combinado...');
+    try {
+      const { generarCombinado } = await import('./pdf-utils.mjs');
+      pdfPath = await generarCombinado(stats.links, OUTPUT_DIR);
+    } catch (err) {
+      console.error(`Error generando PDF combinado: ${err.message}`);
+    }
+  }
+
+  mostrarResumen(stats, inicioMs, pdfPath);
+
+  if (pdfPath) {
+    if (!NO_OPEN) {
+      console.log(`Abriendo PDF combinado...`);
+      abrirUrl(pdfPath);
+    }
+  } else if (stats.links.length > 0 && !NO_OPEN) {
     console.log('Abriendo PDFs en el navegador...');
     for (const link of stats.links) {
       abrirUrl(link);

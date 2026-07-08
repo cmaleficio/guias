@@ -1,27 +1,18 @@
 import http from 'node:http';
 import path from 'node:path';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const API_URL = 'http://192.168.0.14:3020';
 const PUERTO = 9001;
 const CONCURRENCY_DEFAULT = 2;
-const TIMEOUT_PDF = 10000;
+const OUTPUT_DIR = path.join(__dirname, 'output');
+
 const jobs = new Map();
 let jobCounter = 0;
-
-let puppeteer, pdfLib;
-try {
-  puppeteer = await import('puppeteer');
-  pdfLib = await import('pdf-lib');
-} catch {
-  console.log('puppeteer/pdf-lib no instalado — modo sin captura PDF');
-}
-
-const OUTPUT_DIR = path.resolve(__dirname, 'output');
-if (!existsSync(OUTPUT_DIR)) mkdirSync(OUTPUT_DIR, { recursive: true });
 
 function servirHtml(res) {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -103,9 +94,14 @@ function servirHtml(res) {
   </div>
 
   <div class="checkbox">
-    <input type="checkbox" id="pdf" checked ${puppeteer ? '' : 'disabled'}>
-    <label for="pdf">Combinar en PDF</label>
-    ${puppeteer ? '<div class="hint">Descarga única con todas las guías</div>' : '<div class="hint" style="color:#f59e0b">No disponible: puppeteer no instalado</div>'}
+    <input type="checkbox" id="abrirLinks" checked>
+    <label for="abrirLinks">Abrir enlaces</label>
+    <div class="hint">Abre cada guía en el navegador al finalizar</div>
+  </div>
+  <div class="checkbox">
+    <input type="checkbox" id="combinarPdf">
+    <label for="combinarPdf">Combinar en PDF</label>
+    <div class="hint">Descarga las guías y las combina en un solo PDF (requiere wkhtmltopdf)</div>
   </div>
 
   <div class="progress" id="progress">
@@ -142,7 +138,8 @@ async function iniciar() {
     facturas,
     concurrency: parseInt(document.getElementById('concurrency').value) || 2,
     generateOnly: document.getElementById('mode').value === 'generate-only',
-    combinarPDF: document.getElementById('pdf').checked,
+    abrirEnlaces: document.getElementById('abrirLinks').checked,
+    combinarPdf: document.getElementById('combinarPdf').checked,
   };
 
   try {
@@ -169,8 +166,7 @@ async function iniciar() {
         else if (msg.status === 'existe') txt += 'Ya existía (ID=' + msg.guiaId + '), Aprobada';
         else if (msg.status === 'existe-aprobada') txt += 'Ya existía y aprobada (ID=' + msg.guiaId + ')';
         else if (msg.status === 'error') txt += msg.error;
-        else if (msg.status === 'capturando') txt += 'Capturando PDF... (' + msg.currentPDF + '/' + msg.totalPDF + ')';
-        else txt += msg.status;
+        else if (msg.docRef) txt += msg.status;
         div.textContent = txt;
         document.getElementById('log').appendChild(div);
         document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;
@@ -180,47 +176,26 @@ async function iniciar() {
         document.getElementById('tiempo').textContent = msg.elapsed + 's';
       }
 
-      if (msg.type === 'capture-progress') {
-        document.getElementById('bar').style.width = (msg.current / msg.total * 100) + '%';
-        document.getElementById('procesadas').textContent = msg.total;
-        document.getElementById('okCount').textContent = msg.okCount;
-        document.getElementById('errCount').textContent = msg.errCount;
-        document.getElementById('tiempo').textContent = msg.elapsed + 's';
-
-        const div = document.createElement('div');
-        div.className = msg.status === 'ok' ? 'ok' : msg.status === 'error' ? 'err' : 'info';
-        div.textContent = msg.status === 'ok' ? 'PDF capturado (' + msg.current + '/' + msg.total + ')' : 'Error captura: ' + msg.error;
-        document.getElementById('log').appendChild(div);
-        document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;
-      }
-
-      if (msg.type === 'merging') {
-        document.getElementById('bar').style.width = '100%';
-        const div = document.createElement('div');
-        div.className = 'info';
-        div.textContent = 'Combinando PDFs...';
-        document.getElementById('log').appendChild(div);
-        document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;
-      }
-
       if (msg.type === 'complete') {
         evt.close();
         document.getElementById('btn').disabled = false;
         document.getElementById('bar').style.width = '100%';
 
         const resOk = document.getElementById('resultOk');
-        let html = '<strong>Listo.</strong> ' + msg.stats.aprobadas + ' guías aprobadas de ' + msg.stats.total + ' facturas.';
-        if (msg.stats.capturadas > 0) html += '<br>' + msg.stats.capturadas + ' PDFs capturados, ' + msg.stats.falloCaptura + ' fallos.';
-        if (msg.downloadUrl) {
-          const nom = msg.filename || 'guias-combinadas.pdf';
-          html += '<br><a href="' + msg.downloadUrl + '" download="' + nom + '">📄 Descargar ' + nom + '</a>';
-        }
-        if (msg.stats.links && msg.stats.links.length > 0 && !msg.downloadUrl) {
-          html += '<br><br><strong>Links SICM:</strong><br>';
-          for (const link of msg.stats.links.slice(0, 20)) {
-            html += '<a href="' + link + '" target="_blank" rel="noopener" style="display:inline;background:none;color:#2563eb;padding:2px 0;font-size:.78rem">' + link + '</a><br>';
+        let html = '<strong>Completado.</strong> ' + msg.stats.aprobadas + ' guías aprobadas de ' + msg.stats.total + ' facturas.';
+
+        if (msg.pdfPath) {
+          html += '<br><br><a href="' + msg.pdfPath + '" target="_blank" style="display:inline-block;background:#2563eb;color:#fff;padding:10px 24px;border-radius:8px;text-decoration:none;font-weight:600">Abrir PDF combinado</a>';
+        } else if (msg.stats.links.length > 0) {
+          html += '<br><br><strong style="font-size:.85rem;color:#334155">Enlaces SICM generados:</strong><br><div style="max-height:360px;overflow-y:auto;margin-top:10px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;background:#fafafa">';
+          for (const g of msg.stats.links) {
+            const l = typeof g === 'string' ? g : g.link;
+            html += '<div style="padding:4px 0;border-bottom:1px solid #f1f5f9;font-size:.8rem">';
+            html += '<span style="color:#475569;font-weight:600">' + (g.serie ? g.serie + '-' + g.numero : '') + '</span><br>';
+            html += '<a href="' + l + '" target="_blank" rel="noopener" style="color:#2563eb;word-break:break-all;text-decoration:underline">' + l + '</a>';
+            html += '</div>';
           }
-          if (msg.stats.links.length > 20) html += '... y ' + (msg.stats.links.length - 20) + ' más';
+          html += '</div>';
         }
         resOk.innerHTML = html;
         resOk.classList.add('show');
@@ -275,71 +250,6 @@ async function apiPost(path) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function capturarPDFs(links, enviar, stats) {
-  if (!puppeteer || links.length === 0) return [];
-
-  const browser = await puppeteer.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox'],
-  });
-
-  const buffers = [];
-  let capturadas = 0;
-  let fallos = 0;
-  let idx = 0;
-
-  async function worker() {
-    const page = await browser.newPage();
-    page.setDefaultTimeout(TIMEOUT_PDF);
-    page.on('dialog', (d) => d.dismiss());
-
-    while (idx < links.length) {
-      const link = links[idx++];
-      try {
-        await page.goto(link, { waitUntil: 'networkidle0', timeout: TIMEOUT_PDF });
-        const pdf = await page.pdf({ format: 'A4', printBackground: true });
-        buffers.push(pdf);
-        capturadas++;
-        enviar({ type: 'capture-progress', status: 'ok', current: capturadas, total: links.length, okCount: capturadas, errCount: fallos, elapsed: '...' });
-      } catch (e) {
-        fallos++;
-        enviar({ type: 'capture-progress', status: 'error', current: capturadas, total: links.length, okCount: capturadas, errCount: fallos, error: e.message, elapsed: '...' });
-      }
-    }
-
-    await page.close();
-  }
-
-  const concurrency = Math.min(3, links.length);
-  const workers = Array.from({ length: concurrency }, () => worker());
-  await Promise.all(workers);
-  await browser.close();
-
-  return buffers;
-}
-
-async function combinarPDFs(buffers) {
-  if (!pdfLib || buffers.length === 0) return null;
-
-  const mergedPdf = await pdfLib.PDFDocument.create();
-
-  for (const buffer of buffers) {
-    try {
-      const pdf = await pdfLib.PDFDocument.load(buffer);
-      const pages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
-      for (const page of pages) mergedPdf.addPage(page);
-    } catch {}
-  }
-
-  const date = new Date();
-  const ts = `${date.getFullYear()}${String(date.getMonth()+1).padStart(2,'0')}${String(date.getDate()).padStart(2,'0')}-${String(date.getHours()).padStart(2,'0')}${String(date.getMinutes()).padStart(2,'0')}${String(date.getSeconds()).padStart(2,'0')}`;
-  const filename = `guias-${ts}-${buffers.length}.pdf`;
-  const filepath = path.join(OUTPUT_DIR, filename);
-
-  writeFileSync(filepath, await mergedPdf.save());
-  return { filename, filepath };
-}
-
 async function procesarJob(job) {
   const facturas = extraerPares(job.facturas);
   const total = facturas.length;
@@ -348,7 +258,7 @@ async function procesarJob(job) {
     return;
   }
 
-  const stats = { total, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [], capturadas: 0, falloCaptura: 0 };
+  const stats = { total, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [] };
   let current = 0;
   let idx = 0;
   const inicioMs = Date.now();
@@ -381,7 +291,7 @@ async function procesarJob(job) {
           stats.generadas++;
 
           if (job.generateOnly) {
-            stats.links.push(link);
+            stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
             emitir();
             continue;
@@ -390,7 +300,7 @@ async function procesarJob(job) {
           const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
           if (aprRes.ok) {
             stats.aprobadas++;
-            stats.links.push(link);
+            stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
           } else {
             stats.errores++;
@@ -415,14 +325,14 @@ async function procesarJob(job) {
 
           if (guiaExistente.ESTATUS === 'Aprobada') {
             stats.aprobadas++;
-            stats.links.push(link);
+            stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'existe-aprobada', docRef, guiaId });
             emitir();
             continue;
           }
 
           if (job.generateOnly) {
-            stats.links.push(link);
+            stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
             emitir();
             continue;
@@ -431,7 +341,7 @@ async function procesarJob(job) {
           const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
           if (aprRes.ok) {
             stats.aprobadas++;
-            stats.links.push(link);
+            stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
           } else {
             stats.errores++;
@@ -456,32 +366,8 @@ async function procesarJob(job) {
   const workers = Array.from({ length: Math.min(job.concurrency, total) }, () => procesarUna());
   await Promise.all(workers);
 
-  let downloadUrl = null;
-  let filename = null;
-
-  if (job.combinarPDF && stats.links.length > 0 && puppeteer) {
-    job.enviar({ type: 'merging' });
-
-    const buffers = await capturarPDFs(stats.links, job.enviar, stats);
-    stats.capturadas = buffers.length;
-    stats.falloCaptura = stats.links.length - buffers.length;
-
-    if (buffers.length > 0) {
-      const resultado = await combinarPDFs(buffers);
-      if (resultado) {
-        downloadUrl = `/download/${job.id}`;
-        filename = resultado.filename;
-        job.outputPath = resultado.filepath;
-      }
-    }
-  }
-
-  job.enviar({
-    type: 'complete',
-    stats: { ...stats, elapsed: ((Date.now() - inicioMs) / 1000).toFixed(1) },
-    downloadUrl,
-    filename,
-  });
+  job.links = stats.links;
+  job._stats = { ...stats, elapsed: ((Date.now() - inicioMs) / 1000).toFixed(1) };
 }
 
 const server = http.createServer((req, res) => {
@@ -490,22 +376,6 @@ const server = http.createServer((req, res) => {
 
   if (method === 'GET' && url.pathname === '/') {
     servirHtml(res);
-    return;
-  }
-
-  if (method === 'GET' && url.pathname.startsWith('/download/')) {
-    const jobId = url.pathname.slice('/download/'.length);
-    const job = jobs.get(jobId);
-    if (!job || !job.outputPath) {
-      res.writeHead(404); res.end('Archivo no encontrado');
-      return;
-    }
-    const filename = path.basename(job.outputPath);
-    res.writeHead(200, {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${filename}"`,
-    });
-    res.end(readFileSync(job.outputPath));
     return;
   }
 
@@ -539,6 +409,25 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (method === 'GET' && url.pathname.startsWith('/output/')) {
+    const filePath = path.join(OUTPUT_DIR, url.pathname.slice('/output/'.length));
+    if (!filePath.startsWith(OUTPUT_DIR)) {
+      res.writeHead(403); res.end('Forbidden');
+      return;
+    }
+    const stream = fs.createReadStream(filePath);
+    stream.on('open', () => {
+      const ext = path.extname(filePath).toLowerCase();
+      const mime = ext === '.pdf' ? 'application/pdf' : 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': mime });
+      stream.pipe(res);
+    });
+    stream.on('error', () => {
+      res.writeHead(404); res.end('Not Found');
+    });
+    return;
+  }
+
   if (method === 'POST' && url.pathname === '/start') {
     let body = '';
     req.on('data', chunk => body += chunk);
@@ -558,20 +447,52 @@ const server = http.createServer((req, res) => {
           facturas,
           concurrency: parseInt(data.concurrency) || CONCURRENCY_DEFAULT,
           generateOnly: !!data.generateOnly,
-          combinarPDF: !!data.combinarPDF,
+          abrirEnlaces: !!data.abrirEnlaces,
+          combinarPdf: !!data.combinarPdf,
+          links: [],
           res: null,
           enviar: () => {},
           pending: [],
           done: false,
-          outputPath: null,
         };
         jobs.set(jobId, job);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ jobId }));
 
-        procesarJob(job).finally(() => {
+        procesarJob(job).finally(async () => {
           job.done = true;
+
+          const completeMsg = { type: 'complete', stats: job._stats || { total: 0, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [] } };
+
+          if (job.combinarPdf && job.links.length > 0) {
+            try {
+              const { generarCombinado } = await import('./pdf-utils.mjs');
+              const absPath = await generarCombinado(job.links, OUTPUT_DIR);
+              completeMsg.pdfPath = '/output/' + path.basename(absPath);
+            } catch (e) {
+              console.error('Error generando PDF combinado:', e.message);
+            }
+          }
+
+          if (job.abrirEnlaces && job.links.length > 0) {
+            for (const g of job.links) {
+              const url = typeof g === 'string' ? g : g.link;
+              const cmd = process.platform === 'win32' ? 'powershell' : 'xdg-open';
+              const args = process.platform === 'win32' ? ['Start-Process', url] : [url];
+              spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+            }
+          }
+
+          if (completeMsg.pdfPath && job.abrirEnlaces) {
+            const fullUrl = `http://localhost:${PUERTO}${completeMsg.pdfPath}`;
+            const cmd = process.platform === 'win32' ? 'powershell' : 'xdg-open';
+            const args = process.platform === 'win32' ? ['Start-Process', fullUrl] : [fullUrl];
+            spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+          }
+
+          job.enviar(completeMsg);
+
           setTimeout(() => jobs.delete(jobId), 300000);
         });
       } catch (e) {
@@ -588,6 +509,4 @@ const server = http.createServer((req, res) => {
 server.listen(PUERTO, '0.0.0.0', () => {
   console.log(`Servicio de guías disponible en http://0.0.0.0:${PUERTO}`);
   console.log(`(accesible desde otros equipos como http://192.168.0.30:${PUERTO})`);
-  if (puppeteer) console.log('Captura PDF: ACTIVADA (puppeteer + pdf-lib disponibles)');
-  else console.log('Captura PDF: DESACTIVADA (npm install puppeteer pdf-lib para activar)');
 });

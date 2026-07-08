@@ -20,6 +20,14 @@ Integration between ICG (pharma distributor ERP) and Farma Patria (Venezuelan go
 | `npm start` | Production start |
 | `node src/test/test-<name>.js` | Ad-hoc test scripts (no test framework) |
 
+## Root-level services
+
+| Command | Purpose |
+|---------|---------|
+| `node servicio-guias.mjs` | Web UI on port 9001 for batch guide generation (SSE events) |
+| `node batch-guias.mjs [--combine-pdf] ...` | CLI batch processor; `--combine-pdf` generates combined PDF via wkhtmltopdf |
+| `node --check pdf-utils.mjs` | Validate the PDF utility module |
+
 No linter, formatter, typechecker, or CI configured.
 
 ## Key quirks
@@ -29,9 +37,10 @@ No linter, formatter, typechecker, or CI configured.
 - **Sync operations** (articles, clients) run in-memory via `setInterval` polling — state resets on restart.
 - **Guide generation is not transactional** — failure mid-way tries to cancel the guide on SICM as best-effort cleanup.
 - **`querysSQL.js` typo**: method `mapearArticulos` (spelled with one `p`). Query names match that spelling.
-- **N flag**: most ICG tables filter by `N = 'B'` (valid records).
+- **N flag**: most ICG tables filter by `N = 'B' (valid records).
 - **SICM lookup order**: try SICM SOAP → fall back to `CAMPOSLIBRES` tables → mark "NO ENCONTRADO".
 - **`PRUEBA=True`** in `.env` — some code paths check this env var.
+- **PDF combining** via `wkhtmltopdf` + `pdf-lib` (`pdf-utils.mjs`). wkhtmltopdf must be installed at `C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe` or in PATH.
 
 ## Architecture
 
