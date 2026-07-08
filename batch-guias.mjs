@@ -247,7 +247,11 @@ async function main() {
     console.log('Generando PDF combinado...');
     try {
       const { generarCombinado } = await import('./pdf-utils.mjs');
-      pdfPath = await generarCombinado(stats.links, OUTPUT_DIR);
+      const result = await generarCombinado(stats.links, OUTPUT_DIR);
+      pdfPath = result.path;
+      if (result.failed > 0) {
+        console.warn(`  ${result.failed} guía(s) omitida(s) por error de descarga`);
+      }
     } catch (err) {
       console.error(`Error generando PDF combinado: ${err.message}`);
     }
