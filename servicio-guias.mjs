@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const API_URL = 'http://192.168.0.14:3020';
-const PUERTO = parseInt(process.env.PUERTO, 10) || 9001;
+const PUERTO = 9001;
 const CONCURRENCY_DEFAULT = 2;
 const OUTPUT_DIR = path.join(__dirname, 'output');
 
