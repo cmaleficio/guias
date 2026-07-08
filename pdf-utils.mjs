@@ -115,11 +115,11 @@ function extraerRef(u) {
 }
 
 async function generarListaHtml(urls, failures = []) {
-  const failedUrls = new Set(failures.map(f => f.url));
+  const failedIndices = new Set(failures.map(f => f.index));
   const items = urls.map((u, i) => {
     const url = typeof u === 'string' ? u : (u.link || u.url || '');
     const ref = extraerRef(u) || url.match(/id_guia=(\d+)/)?.[1] || `Guía ${i + 1}`;
-    const isFailed = failedUrls.has(url);
+    const isFailed = failedIndices.has(i);
     const rowStyle = isFailed ? 'background:#fef2f2;color:#991b1b' : '';
     const badge = isFailed ? ' <span style="color:#dc2626;font-size:11px">(ERROR)</span>' : '';
     return `<tr style="${rowStyle}">
@@ -148,13 +148,21 @@ async function generarListaHtml(urls, failures = []) {
 export async function generarCombinado(urls, outputDir, onProgress = null) {
   await mkdir(outputDir, { recursive: true });
 
+  const total = urls.length;
   const timestamp = new Date().toISOString().replace(/[:.-]/g, '').slice(0, 14);
   const individualDir = join(outputDir, `temp-${timestamp}`);
   await mkdir(individualDir, { recursive: true });
 
+  if (total === 0) {
+    try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
+    const result = { path: null, total: 0, succeeded: 0, failed: 0, failures: [] };
+    if (onProgress) onProgress({ type: 'merge-done', ...result });
+    return result;
+  }
+
   const pdfs = [];
   const failures = [];
-  const total = urls.length;
+  let urlOkCount = 0;
 
   for (let i = 0; i < total; i++) {
     const url = typeof urls[i] === 'string' ? urls[i] : urls[i].link || urls[i].url;
@@ -180,9 +188,10 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
         }
       });
       pdfs.push(pdfPath);
+      urlOkCount++;
       if (onProgress) onProgress({ type: 'fetch-ok', url, index: i + 1, total, ref });
     } catch (err) {
-      failures.push({ url, ref, error: err.message });
+      failures.push({ index: i, url, ref, error: err.message });
       if (onProgress) onProgress({ type: 'fetch-skip', url, index: i + 1, total, ref, error: err.message });
     }
   }
@@ -211,7 +220,7 @@ export async function generarCombinado(urls, outputDir, onProgress = null) {
 
   try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
 
-  const result = { path: outputPath, total, succeeded: pdfs.length - 1, failed: failures.length, failures: failures.map(f => f.ref) };
+  const result = { path: outputPath, total, succeeded: urlOkCount, failed: failures.length, failures: failures.map(f => f.ref) };
   if (onProgress) onProgress({ type: 'merge-done', ...result });
   return result;
 }
