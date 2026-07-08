@@ -1,61 +1,86 @@
-import { writeFile, mkdir } from 'node:fs/promises';
+import fs, { writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execSync } from 'node:child_process';
+import puppeteer from 'puppeteer';
 import { PDFDocument } from 'pdf-lib';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-function findWkhtmltopdf() {
-  const candidates = [
-    'wkhtmltopdf',
-    'C:\\Program Files\\wkhtmltopdf\\bin\\wkhtmltopdf.exe',
-    'C:\\Program Files (x86)\\wkhtmltopdf\\bin\\wkhtmltopdf.exe',
-  ];
-  for (const cmd of candidates) {
-    try {
-      execSync(`"${cmd}" --version`, { stdio: 'ignore' });
-      return cmd;
-    } catch { }
-  }
-  throw new Error(
-    'wkhtmltopdf no encontrado. Instalalo desde https://wkhtmltopdf.org/downloads.html',
-  );
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+
+async function lanzarBrowser() {
+  return puppeteer.launch({
+    headless: 'shell',
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  });
 }
 
-const WKHTMLTOPDF = findWkhtmltopdf();
-
 export async function sicmHtmlToPdf(url, outputPath) {
-  const tmpHtml = join(tmpdir(), `sicm-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
-
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-  });
-
-  if (!res.ok) throw new Error(`Error fetching ${url}: HTTP ${res.status}`);
-
-  const html = await res.text();
-
-  const fixedHtml = html
-    .replace(/(src|href|action)=(["'])\//g, (m, attr, quote) => {
-      return `${attr}=${quote}http://sicm.gob.ve/`;
-    })
-    .replace(/url\(['"]?\//g, 'url(http://sicm.gob.ve/');
-
-  await writeFile(tmpHtml, fixedHtml, 'utf-8');
-
+  const browser = await lanzarBrowser();
   try {
-    execSync(
-      `"${WKHTMLTOPDF}" --enable-local-file-access "${tmpHtml}" "${outputPath}"`,
-      { stdio: 'pipe', timeout: 30000 },
-    );
-  } catch (e) {
-    if (e.status !== 1) throw e;
+    const page = await browser.newPage();
+    await page.setUserAgent(UA);
+    await page.goto(url, { waitUntil: 'networkidle0', timeout: 9000 });
+    await page.pdf({
+      path: outputPath,
+      format: 'A4',
+      printBackground: true,
+      margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    });
   } finally {
-    try { await import('node:fs/promises').then(fs => fs.unlink(tmpHtml)); } catch { }
+    await browser.close();
+  }
+}
+
+export async function sicmHtmlToPdfFromHtml(html, outputPath) {
+  const tmpFile = join(tmpdir(), `sicm-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
+  await writeFile(tmpFile, html, 'utf-8');
+  const browser = await lanzarBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(UA);
+    await page.goto(`file://${tmpFile}`, { waitUntil: 'networkidle0', timeout: 9000 });
+    await page.pdf({
+      path: outputPath,
+      format: 'A4',
+      printBackground: true,
+      margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    });
+  } finally {
+    await browser.close();
+    try { await fs.unlink(tmpFile); } catch { }
+  }
+}
+
+const RETRY_DELAY_MS = 1000;
+
+async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 9000, onAttempt = null) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let browser;
+    try {
+      browser = await lanzarBrowser();
+      const page = await browser.newPage();
+      await page.setUserAgent(UA);
+      await page.goto(url, { waitUntil: 'networkidle0', timeout });
+      await page.pdf({
+        path: outputPath,
+        format: 'A4',
+        printBackground: true,
+        margin: { top: 0, right: 0, bottom: 0, left: 0 },
+      });
+      if (onAttempt) onAttempt(attempt, maxAttempts, null);
+      return outputPath;
+    } catch (err) {
+      if (onAttempt) onAttempt(attempt, maxAttempts, err);
+      if (attempt < maxAttempts) {
+        await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+      } else {
+        throw err;
+      }
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+    }
   }
 }
 
@@ -63,9 +88,7 @@ export async function combinarPdfs(pdfPaths, outputPath) {
   const combinedPdf = await PDFDocument.create();
 
   for (const pdfPath of pdfPaths) {
-    const pdfBytes = await import('node:fs/promises').then(fs =>
-      fs.readFile(pdfPath),
-    );
+    const pdfBytes = await fs.readFile(pdfPath);
     const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
     const indices = doc.getPageIndices();
     const pages = await combinedPdf.copyPages(doc, indices);
@@ -78,7 +101,7 @@ export async function combinarPdfs(pdfPaths, outputPath) {
   await writeFile(outputPath, bytes);
 
   for (const pdfPath of pdfPaths) {
-    try { await import('node:fs/promises').then(fs => fs.unlink(pdfPath)); } catch { }
+    try { await fs.unlink(pdfPath); } catch { }
   }
 }
 
@@ -91,12 +114,16 @@ function extraerRef(u) {
   return '';
 }
 
-async function generarListaHtml(urls) {
+async function generarListaHtml(urls, failures = []) {
+  const failedUrls = new Set(failures.map(f => f.url));
   const items = urls.map((u, i) => {
     const url = typeof u === 'string' ? u : (u.link || u.url || '');
     const ref = extraerRef(u) || url.match(/id_guia=(\d+)/)?.[1] || `Guía ${i + 1}`;
-    return `<tr>
-      <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155">${ref}</td>
+    const isFailed = failedUrls.has(url);
+    const rowStyle = isFailed ? 'background:#fef2f2;color:#991b1b' : '';
+    const badge = isFailed ? ' <span style="color:#dc2626;font-size:11px">(ERROR)</span>' : '';
+    return `<tr style="${rowStyle}">
+      <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155">${ref}${badge}</td>
       <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0"><a href="${url}" style="color:#2563eb;word-break:break-all">${url}</a></td>
     </tr>`;
   }).join('\n');
@@ -118,7 +145,7 @@ async function generarListaHtml(urls) {
   return html;
 }
 
-export async function generarCombinado(urls, outputDir) {
+export async function generarCombinado(urls, outputDir, onProgress = null) {
   await mkdir(outputDir, { recursive: true });
 
   const timestamp = new Date().toISOString().replace(/[:.-]/g, '').slice(0, 14);
@@ -126,47 +153,65 @@ export async function generarCombinado(urls, outputDir) {
   await mkdir(individualDir, { recursive: true });
 
   const pdfs = [];
+  const failures = [];
+  const total = urls.length;
 
-  for (let i = 0; i < urls.length; i++) {
+  for (let i = 0; i < total; i++) {
     const url = typeof urls[i] === 'string' ? urls[i] : urls[i].link || urls[i].url;
     const pdfPath = join(individualDir, `guia-${i + 1}.pdf`);
-    process.stdout.write(`  PDF ${i + 1}/${urls.length}: convirtiendo... `);
+    const ref = extraerRef(urls[i]) || `Guía ${i + 1}`;
+
+    if (onProgress) onProgress({ type: 'fetch-start', url, index: i + 1, total, ref });
+
     try {
-      await sicmHtmlToPdf(url, pdfPath);
+      await fetchPdfWithRetry(url, pdfPath, 5, 9000, (attempt, maxAttempts, err) => {
+        if (onProgress) {
+          onProgress({
+            type: 'fetch-attempt',
+            url,
+            index: i + 1,
+            total,
+            ref,
+            attempt,
+            maxAttempts,
+            ok: !err,
+            error: err ? err.message : null,
+          });
+        }
+      });
       pdfs.push(pdfPath);
-      console.log('OK');
+      if (onProgress) onProgress({ type: 'fetch-ok', url, index: i + 1, total, ref });
     } catch (err) {
-      console.log(`ERR ${err.message}`);
+      failures.push({ url, ref, error: err.message });
+      if (onProgress) onProgress({ type: 'fetch-skip', url, index: i + 1, total, ref, error: err.message });
     }
   }
 
-  if (pdfs.length === 0) {
-    try { await import('node:fs/promises').then(fs => fs.rm(individualDir, { recursive: true, force: true })); } catch { }
-    throw new Error('No se pudo generar ningún PDF');
+  if (onProgress) onProgress({ type: 'merge-start', totalPages: pdfs.length, total, failures: failures.length });
+
+  const listaHtml = await generarListaHtml(urls, failures);
+  const listaPath = join(individualDir, '00-indice.pdf');
+  try {
+    await sicmHtmlToPdfFromHtml(listaHtml, listaPath);
+    pdfs.unshift(listaPath);
+  } catch (err) {
+    console.error('Error generando índice PDF:', err.message);
   }
 
-  process.stdout.write(`  Generando índice... `);
-  const listaHtml = await generarListaHtml(urls);
-  const listaPath = join(individualDir, '00-indice.pdf');
-  const tmpLista = join(tmpdir(), `indice-${Date.now()}.html`);
-  await writeFile(tmpLista, listaHtml, 'utf-8');
-  try {
-    execSync(`"${WKHTMLTOPDF}" --enable-local-file-access "${tmpLista}" "${listaPath}"`, { stdio: 'pipe' });
-  } catch (e) {
-    if (e.status !== 1) throw e;
+  if (pdfs.length <= 1 && failures.length === total) {
+    try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
+    const result = { path: null, total, succeeded: 0, failed: total, failures: failures.map(f => f.ref) };
+    if (onProgress) onProgress({ type: 'merge-done', ...result });
+    return result;
   }
-  try { await import('node:fs/promises').then(fs => fs.unlink(tmpLista)); } catch { }
-  pdfs.unshift(listaPath);
-  console.log('OK');
 
   const outputName = `guias-${timestamp}-${pdfs.length - 1}.pdf`;
   const outputPath = join(outputDir, outputName);
-
-  process.stdout.write(`  Combinando ${pdfs.length} PDFs... `);
   await combinarPdfs(pdfs, outputPath);
-  console.log('OK');
 
-  try { await import('node:fs/promises').then(fs => fs.rm(individualDir, { recursive: true, force: true })); } catch { }
+  try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
 
-  return outputPath;
+  const result = { path: outputPath, total, succeeded: pdfs.length - 1, failed: failures.length, failures: failures.map(f => f.ref) };
+  if (onProgress) onProgress({ type: 'merge-done', ...result });
+  return result;
 }
