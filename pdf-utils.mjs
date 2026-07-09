@@ -12,7 +12,10 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 async function lanzarBrowser() {
   return puppeteer.launch({
     headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    args: [
+      '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+      '--disable-features=HttpsFirstModeForVulnerableSites,HttpsFirstBalancedMode,HttpsOnlyMode,HttpsUpgrades',
+    ],
   });
 }
 

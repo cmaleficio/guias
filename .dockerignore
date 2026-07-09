@@ -1,0 +1,9 @@
+node_modules
+.git
+.gitignore
+*.md
+API_FarmaPatria-ICG
+facguias.php
+view_facguias.php
+batch-guias.bat
+output

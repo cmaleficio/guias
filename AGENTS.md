@@ -25,7 +25,7 @@ Integration between ICG (pharma distributor ERP) and Farma Patria (Venezuelan go
 | Command | Purpose |
 |---------|---------|
 | `node servicio-guias.mjs` | Web UI on port 9001 for batch guide generation (SSE events) |
-| `node batch-guias.mjs [--combine-pdf] ...` | CLI batch processor; `--combine-pdf` generates combined PDF via wkhtmltopdf |
+| `node batch-guias.mjs [--combine-pdf] ...` | CLI batch processor; `--combine-pdf` generates combined PDF via Puppeteer |
 | `node --check pdf-utils.mjs` | Validate the PDF utility module |
 
 No linter, formatter, typechecker, or CI configured.
@@ -40,7 +40,8 @@ No linter, formatter, typechecker, or CI configured.
 - **N flag**: most ICG tables filter by `N = 'B' (valid records).
 - **SICM lookup order**: try SICM SOAP → fall back to `CAMPOSLIBRES` tables → mark "NO ENCONTRADO".
 - **`PRUEBA=True`** in `.env` — some code paths check this env var.
-- **PDF combining** via `wkhtmltopdf` + `pdf-lib` (`pdf-utils.mjs`). wkhtmltopdf must be installed at `C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe` or in PATH.
+- **PDF combining** via Puppeteer + `pdf-lib` (`pdf-utils.mjs`). Chromium viene con Puppeteer.
+- **Chrome HTTPS flag**: `lanzarBrowser()` en `pdf-utils.mjs` requiere `--disable-features=HttpsFirstModeForVulnerableSites,HttpsFirstBalancedMode,HttpsOnlyMode,HttpsUpgrades` porque Chrome bloquea `http://sicm.gob.ve` con `ERR_BLOCKED_BY_CLIENT` (el dominio no tiene HTTPS en puerto 443).
 
 ## Architecture
 

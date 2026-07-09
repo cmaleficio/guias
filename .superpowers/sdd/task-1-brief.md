@@ -1,0 +1,177 @@
+# Task 1: pdf-utils.mjs — Retry wrapper + progress callback + timeout reduction
+
+**Files:**
+- Modify: `pdf-utils.mjs`
+
+**Interfaces:**
+- Consumes: existing `lanzarBrowser()`, `sicmHtmlToPdf`, `sicmHtmlToPdfFromHtml`, `combinarPdfs`, `generarListaHtml`, `extraerRef`
+- Produces: `generarCombinado(urls, outputDir, onProgress?)` with new signature returning `{ path, total, succeeded, failed, failures }`
+
+## Steps
+
+### Step 1: Add `fetchPdfWithRetry` helper function
+
+Add between `sicmHtmlToPdfFromHtml` (line 54) and `combinarPdfs` (line 56):
+
+```js
+const RETRY_DELAY_MS = 1000;
+
+async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 9000, onAttempt = null) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let browser;
+    try {
+      browser = await lanzarBrowser();
+      const page = await browser.newPage();
+      await page.setUserAgent(UA);
+      await page.goto(url, { waitUntil: 'networkidle0', timeout });
+      await page.pdf({
+        path: outputPath,
+        format: 'A4',
+        printBackground: true,
+        margin: { top: 0, right: 0, bottom: 0, left: 0 },
+      });
+      if (onAttempt) onAttempt(attempt, maxAttempts, null);
+      return outputPath;
+    } catch (err) {
+      if (onAttempt) onAttempt(attempt, maxAttempts, err);
+      if (attempt < maxAttempts) {
+        await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+      } else {
+        throw err;
+      }
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+    }
+  }
+}
+```
+
+### Step 2: Reduce timeouts
+
+- Line 24: change `timeout: 30000` to `timeout: 9000`
+- Line 43: change `timeout: 15000` to `timeout: 9000`
+
+### Step 3: Replace `sicmHtmlToPdf` usage with `fetchPdfWithRetry` in `generarCombinado`
+
+Replace the entire `generarCombinado` function (lines 113-161) with:
+
+```js
+export async function generarCombinado(urls, outputDir, onProgress = null) {
+  await mkdir(outputDir, { recursive: true });
+
+  const timestamp = new Date().toISOString().replace(/[:.-]/g, '').slice(0, 14);
+  const individualDir = join(outputDir, `temp-${timestamp}`);
+  await mkdir(individualDir, { recursive: true });
+
+  const pdfs = [];
+  const failures = [];
+  const total = urls.length;
+
+  for (let i = 0; i < total; i++) {
+    const url = typeof urls[i] === 'string' ? urls[i] : urls[i].link || urls[i].url;
+    const pdfPath = join(individualDir, `guia-${i + 1}.pdf`);
+    const ref = extraerRef(urls[i]) || `Guía ${i + 1}`;
+
+    if (onProgress) onProgress({ type: 'fetch-start', url, index: i + 1, total, ref });
+
+    try {
+      await fetchPdfWithRetry(url, pdfPath, 5, 9000, (attempt, maxAttempts, err) => {
+        if (onProgress) {
+          onProgress({
+            type: 'fetch-attempt',
+            url,
+            index: i + 1,
+            total,
+            ref,
+            attempt,
+            maxAttempts,
+            ok: !err,
+            error: err ? err.message : null,
+          });
+        }
+      });
+      pdfs.push(pdfPath);
+      if (onProgress) onProgress({ type: 'fetch-ok', url, index: i + 1, total, ref });
+    } catch (err) {
+      failures.push({ url, ref, error: err.message });
+      if (onProgress) onProgress({ type: 'fetch-skip', url, index: i + 1, total, ref, error: err.message });
+    }
+  }
+
+  if (onProgress) onProgress({ type: 'merge-start', totalPages: pdfs.length, total, failures: failures.length });
+
+  const listaHtml = await generarListaHtml(urls, failures);
+  const listaPath = join(individualDir, '00-indice.pdf');
+  try {
+    await sicmHtmlToPdfFromHtml(listaHtml, listaPath);
+    pdfs.unshift(listaPath);
+  } catch (err) {
+    console.error('Error generando índice PDF:', err.message);
+  }
+
+  if (pdfs.length <= 1 && failures.length === total) {
+    try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
+    const result = { path: null, total, succeeded: 0, failed: total, failures: failures.map(f => f.ref) };
+    if (onProgress) onProgress({ type: 'merge-done', ...result });
+    return result;
+  }
+
+  const outputName = `guias-${timestamp}-${pdfs.length - 1}.pdf`;
+  const outputPath = join(outputDir, outputName);
+  await combinarPdfs(pdfs, outputPath);
+
+  try { await fs.rm(individualDir, { recursive: true, force: true }); } catch { }
+
+  const result = { path: outputPath, total, succeeded: pdfs.length - 1, failed: failures.length, failures: failures.map(f => f.ref) };
+  if (onProgress) onProgress({ type: 'merge-done', ...result });
+  return result;
+}
+```
+
+### Step 4: Update `generarListaHtml` to mark failed entries
+
+Change signature to `async function generarListaHtml(urls, failures = [])` and add failure marking:
+
+```js
+async function generarListaHtml(urls, failures = []) {
+  const failedUrls = new Set(failures.map(f => f.url));
+  const items = urls.map((u, i) => {
+    const url = typeof u === 'string' ? u : (u.link || u.url || '');
+    const ref = extraerRef(u) || url.match(/id_guia=(\d+)/)?.[1] || `Guía ${i + 1}`;
+    const isFailed = failedUrls.has(url);
+    const rowStyle = isFailed ? 'background:#fef2f2;color:#991b1b' : '';
+    const badge = isFailed ? ' <span style="color:#dc2626;font-size:11px">(ERROR)</span>' : '';
+    return `<tr style="${rowStyle}">
+      <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155">${ref}${badge}</td>
+      <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0"><a href="${url}" style="color:#2563eb;word-break:break-all">${url}</a></td>
+    </tr>`;
+  }).join('\n');
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><title>Índice de Guías</title></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:40px;background:#f8fafc">
+  <h1 style="font-size:22px;font-weight:700;color:#0f172a;margin-bottom:4px">Guías de Despacho</h1>
+  <p style="color:#64748b;margin-bottom:24px;font-size:14px">${urls.length} guía(s) — ${new Date().toLocaleDateString('es-VE')}</p>
+  <table style="width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.06)">
+    <thead><tr style="background:#f1f5f9;text-align:left">
+      <th style="padding:10px 12px;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase">Referencia</th>
+      <th style="padding:10px 12px;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase">Enlace SICM</th>
+    </tr></thead>
+    <tbody>${items}</tbody>
+  </table>
+</body></html>`;
+  return html;
+}
+```
+
+### Step 5: Verify
+
+Run: `node --check pdf-utils.mjs`
+Expected: No output (exit code 0)
+
+## Global Constraints
+- No new npm dependencies
+- ES modules (type: module)
+- No comments in code
+- Backward compatible: onProgress defaults to null

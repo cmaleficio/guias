@@ -1,0 +1,12 @@
+services:
+  servicio-guias:
+    build: .
+    container_name: servicio-guias
+    ports:
+      - "9001:9001"
+    environment:
+      - API_URL=http://192.168.0.14:3020
+      - TZ=America/Caracas
+    volumes:
+      - ./output:/app/output
+    restart: unless-stopped
