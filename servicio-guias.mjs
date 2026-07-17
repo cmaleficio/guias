@@ -60,6 +60,12 @@ function servirHtml(res) {
   .result-err.show { display: block; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
   .result-ok a { display: inline-block; margin-top: 8px; background: #2563eb; color: #fff; padding: 10px 24px; border-radius: 8px; text-decoration: none; font-weight: 600; }
   .result-ok a:hover { background: #1d4ed8; }
+  .sicm-bar { display: flex; gap: 16px; margin-bottom: 16px; padding: 10px 14px; background: #f8fafc; border-radius: 10px; border: 1px solid #e2e8f0; font-size: .8rem; font-weight: 500; }
+  .sicm-bar .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+  .sicm-bar .dot.up { background: #22c55e; }
+  .sicm-bar .dot.down { background: #ef4444; }
+  .sicm-bar .dot.checking { background: #94a3b8; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
 </style>
 </head>
 <body>
@@ -70,6 +76,11 @@ function servirHtml(res) {
     <small>Farma Patria — SICM</small>
   </h1>
   <p class="sub">Pegá las facturas (una por línea) en formato <strong>SERIE-NUMERO</strong></p>
+
+  <div class="sicm-bar" id="sicmBar">
+    <span id="sicmWeb"><span class="dot checking"></span>Web: Verificando...</span>
+    
+  </div>
 
   <div class="result-ok" id="resultOk"></div>
   <div class="result-err" id="resultErr"></div>
@@ -128,6 +139,52 @@ function servirHtml(res) {
 </div>
 
 <script>
+const STATUS = { web: 'checking', api: 'checking', webPrev: 'checking', apiPrev: 'checking' };
+
+function actualizarIndicador(id, status) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const dot = el.querySelector('.dot');
+  dot.className = 'dot ' + status;
+  const label = status === 'up' ? 'Online' : status === 'down' ? 'Offline' : 'Verificando...';
+  el.innerHTML = '<span class="dot ' + status + '"></span>' + (id === 'sicmWeb' ? 'Web' : 'API') + ': ' + label;
+}
+
+async function checkSicmWeb() {
+  try {
+    await fetch('http://sicm.gob.ve/sicm.php?wsdl', { mode: 'no-cors', signal: AbortSignal.timeout(5000) });
+    STATUS.web = 'up';
+  } catch {
+    STATUS.web = 'down';
+  }
+  if (STATUS.webPrev === 'up' && STATUS.web === 'down') {
+    const el = document.getElementById('sicmWeb');
+    if (el) el.style.color = '#dc2626';
+  }
+  STATUS.webPrev = STATUS.web;
+  actualizarIndicador('sicmWeb', STATUS.web);
+}
+
+async function checkSicmApi() {
+  try {
+    const r = await fetch('/api/scim/status', { signal: AbortSignal.timeout(10000) });
+    const d = await r.json();
+    STATUS.api = d.sicmBack === 'up' ? 'up' : 'down';
+  } catch {
+    STATUS.api = 'down';
+  }
+  if (STATUS.apiPrev === 'up' && STATUS.api === 'down') {
+    const el = document.getElementById('sicmApi');
+    if (el) el.style.color = '#dc2626';
+  }
+  STATUS.apiPrev = STATUS.api;
+  actualizarIndicador('sicmApi', STATUS.api);
+}
+
+checkSicmWeb();
+checkSicmApi();
+setInterval(() => { checkSicmWeb(); checkSicmApi(); }, 15000);
+
 async function iniciar() {
   const lista = document.getElementById('lista').value.trim();
   if (!lista) return alert('Pegá al menos una factura');
@@ -330,6 +387,8 @@ async function apiPost(path) {
   return { ok: res.ok, status: res.status, data };
 }
 
+const ts = () => new Date().toISOString().slice(11, 19);
+
 async function procesarJob(job) {
   const facturas = extraerPares(job.facturas);
   const total = facturas.length;
@@ -338,6 +397,7 @@ async function procesarJob(job) {
     return;
   }
 
+  console.log(`[${ts()}] [${job.id}] Iniciando ${total} facturas (concurrencia: ${job.concurrency})`);
   const stats = { total, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [] };
   let current = 0;
   let idx = 0;
@@ -361,6 +421,7 @@ async function procesarJob(job) {
       current++;
 
       try {
+        console.log(`[${ts()}] [${job.id}] ${docRef}: Generando guía...`);
         const genRes = await apiPost(
           `/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`,
         );
@@ -369,6 +430,7 @@ async function procesarJob(job) {
           const guiaId = genRes.data.guia;
           const link = genRes.data.link;
           stats.generadas++;
+          console.log(`[${ts()}] [${job.id}] ${docRef}: Guía creada ID=${guiaId}`);
 
           if (job.generateOnly) {
             stats.links.push({ link, serie, numero, guiaId });
@@ -377,14 +439,18 @@ async function procesarJob(job) {
             continue;
           }
 
+          console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía ID=${guiaId}...`);
           const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
           if (aprRes.ok) {
             stats.aprobadas++;
             stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
+            console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
           } else {
             stats.errores++;
-            job.enviar({ type: 'progress', status: 'error', docRef, error: `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}` });
+            const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
+            job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
           }
           emitir();
           continue;
@@ -395,6 +461,7 @@ async function procesarJob(job) {
           if (!guiaExistente) {
             stats.errores++;
             job.enviar({ type: 'progress', status: 'error', docRef, error: 'Guia ya existe (sin datos)' });
+            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — Guia ya existe (sin datos)`);
             emitir();
             continue;
           }
@@ -402,6 +469,7 @@ async function procesarJob(job) {
           const guiaId = guiaExistente.NUMGUIASICM;
           const link = guiaExistente.RESPUESTASICM || `http://sicm.gob.ve/g_4cguia.php?id_guia=${guiaId}`;
           stats.yaExistian++;
+          console.log(`[${ts()}] [${job.id}] ${docRef}: Ya existe ID=${guiaId} estado=${guiaExistente.ESTATUS}`);
 
           if (guiaExistente.ESTATUS === 'Aprobada') {
             stats.aprobadas++;
@@ -418,14 +486,18 @@ async function procesarJob(job) {
             continue;
           }
 
+          console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía existente ID=${guiaId}...`);
           const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
           if (aprRes.ok) {
             stats.aprobadas++;
             stats.links.push({ link, serie, numero, guiaId });
             job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
+            console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
           } else {
             stats.errores++;
-            job.enviar({ type: 'progress', status: 'error', docRef, error: `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}` });
+            const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
+            job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
           }
           emitir();
           continue;
@@ -434,10 +506,12 @@ async function procesarJob(job) {
         stats.errores++;
         const errMsg = genRes.data?.msg || genRes.data?.error || `HTTP ${genRes.status}`;
         job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
         emitir();
       } catch (e) {
         stats.errores++;
         job.enviar({ type: 'progress', status: 'error', docRef, error: e.message });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${e.message}`);
         emitir();
       }
     }
@@ -456,6 +530,25 @@ const server = http.createServer((req, res) => {
 
   if (method === 'GET' && url.pathname === '/') {
     servirHtml(res);
+    return;
+  }
+
+  if (method === 'GET' && url.pathname === '/api/scim/status') {
+    const SICM_URL = 'http://sicm.gob.ve/sicm.php?wsdl';
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    });
+    const start = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    fetch(SICM_URL, { signal: ctrl.signal }).then(() => {
+      clearTimeout(timer);
+      res.end(JSON.stringify({ sicmBack: 'up', error: null, ms: Date.now() - start }));
+    }).catch((err) => {
+      clearTimeout(timer);
+      res.end(JSON.stringify({ sicmBack: 'down', error: err.message, ms: Date.now() - start }));
+    });
     return;
   }
 
@@ -546,6 +639,7 @@ const server = http.createServer((req, res) => {
           const completeMsg = { type: 'complete', stats: job._stats || { total: 0, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [] } };
 
           if (job.combinarPdf && job.links.length > 0) {
+            console.log(`[${ts()}] [${job.id}] Iniciando combinación PDF (${job.links.length} guías)...`);
             try {
               const { generarCombinado } = await import('./pdf-utils.mjs');
               const result = await generarCombinado(job.links, OUTPUT_DIR, (p) => {
@@ -553,10 +647,13 @@ const server = http.createServer((req, res) => {
               });
               if (result.path) {
                 completeMsg.pdfPath = '/output/' + path.basename(result.path);
+                console.log(`[${ts()}] [${job.id}] PDF combinado: ${result.path}`);
+              } else {
+                console.warn(`[${ts()}] [${job.id}] PDF combinado: sin resultado (${result.succeeded} OK, ${result.failed} fallos)`);
               }
               completeMsg.combineStats = { total: result.total, succeeded: result.succeeded, failed: result.failed, failures: result.failures };
             } catch (e) {
-              console.error('Error generando PDF combinado:', e.message);
+              console.error(`[${ts()}] [${job.id}] Error PDF combinado: ${e.message}`);
               job.enviar({ type: 'combine-progress', subtype: 'error', message: e.message });
             }
           }

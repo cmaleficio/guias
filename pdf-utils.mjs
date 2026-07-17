@@ -7,6 +7,8 @@ import { PDFDocument } from 'pdf-lib';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+const ts = () => new Date().toISOString().slice(11, 19);
+
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 
 async function lanzarBrowser() {
@@ -37,6 +39,7 @@ export async function sicmHtmlToPdf(url, outputPath) {
 }
 
 export async function sicmHtmlToPdfFromHtml(html, outputPath) {
+  console.log(`[${ts()}] [PDF] Generando índice desde HTML...`);
   const tmpFile = join(tmpdir(), `sicm-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
   await writeFile(tmpFile, html, 'utf-8');
   const browser = await lanzarBrowser();
@@ -50,6 +53,7 @@ export async function sicmHtmlToPdfFromHtml(html, outputPath) {
       printBackground: true,
       margin: { top: 0, right: 0, bottom: 0, left: 0 },
     });
+    console.log(`[${ts()}] [PDF] Índice generado: ${outputPath}`);
   } finally {
     await browser.close();
     try { await fs.unlink(tmpFile); } catch { }
@@ -62,6 +66,7 @@ async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 900
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let browser;
     try {
+      console.log(`[${ts()}] [PDF] ${outputPath.split(/[/\\]/).pop()}: Intento ${attempt}/${maxAttempts}`);
       browser = await lanzarBrowser();
       const page = await browser.newPage();
       await page.setUserAgent(UA);
@@ -73,9 +78,11 @@ async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 900
         margin: { top: 0, right: 0, bottom: 0, left: 0 },
       });
       if (onAttempt) onAttempt(attempt, maxAttempts, null);
+      console.log(`[${ts()}] [PDF] ${outputPath.split(/[/\\]/).pop()}: OK`);
       return outputPath;
     } catch (err) {
       if (onAttempt) onAttempt(attempt, maxAttempts, err);
+      console.warn(`[${ts()}] [PDF] ${outputPath.split(/[/\\]/).pop()}: Intento ${attempt}/${maxAttempts} falló — ${err.message}`);
       if (attempt < maxAttempts) {
         await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
       } else {
@@ -168,6 +175,7 @@ export async function generarCombinado(urls, outputDir, onProgress) {
   const failures = [];
   let urlOkCount = 0;
 
+  console.log(`[${ts()}] [PDF] Procesando ${total} URLs para combinar...`);
   for (let i = 0; i < total; i++) {
     const url = typeof urls[i] === 'string' ? urls[i] : urls[i].link || urls[i].url;
     const pdfPath = join(individualDir, `guia-${i + 1}.pdf`);

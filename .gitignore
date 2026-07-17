@@ -1,15 +1,5 @@
-# Environment files
-**/.env
-**/.env.*
-
-# Dependencies
 node_modules/
-
-# Logs
-*.log
-FarmapatriaLogs/
-
-# OS/editor files
-.DS_Store
-Thumbs.db
-.vscode/
+output/*.pdf
+output/temp-*/
+test-pdf.pdf
+.dockerignore
