@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-07-18
+
+### Added
+- **Dashboard automático** (`servicio-guias.mjs`): nueva vista en `/dashboard` con auto-polling de facturas ZAVF desde la API ICG (cada 10 s configurable via `POLL_INTERVAL`). Genera guías SICM y descarga PDFs automáticamente con reintentos separados (guía ×10, PDF ×10).
+- **SQLite persistente** (`data/facturas.db`): estado de facturas se guarda en disco y sobrevive reinicios. Schema `facturas` con columns `key`, `serie`, `numero`, `estatus_guia`, `link_sicm`, `pdf_listo`, `intentos_guia`, `intentos_pdf`, `ultimo_error_guia`, `ultimo_error_pdf`, `creada`, `actualizada`.
+- **Dashboard UI**: tabla con selección por checkbox, filtros por estatus, badges de estado, botones de acción (Generar, Reintentar, Descargar PDFs, Combinar en PDF), contadores de stats en tiempo real.
+- **Endpoints dashboard**: `GET /api/dashboard/facturas`, `GET /api/dashboard/stats`, `POST /api/dashboard/reintentar`, `POST /api/dashboard/reintentar-todos`, `POST /api/dashboard/generar-manual`, `GET /api/dashboard/pdf/:key.pdf`, `POST /api/dashboard/combinar`.
+- **Cola de concurrencia**: MAX_CONCURRENT_GUIAS=3, MAX_CONCURRENT_PDFS=2 con semáforo para evitar saturar SICM.
+- **Toggle de polling**: botón "Pausar"/"Activar" en el dashboard para detener/reanudar la generación automática. Estado persistido en SQLite (`config` table). Endpoint `GET/POST /api/dashboard/polling`.
+- **Navegación entre vistas**: link "Dashboard automático" en la página `/` y link "Generación rápida" en el dashboard.
+
+### Fixed
+- **Case sensitivity** en merge loop: status de SICM (`"Aprobada"`) se normaliza a lowercase al hacer upsert en DB. Previo a esto, 112 entradas quedaban con status incorrecto.
+- **DB parameter binding**: todas las llamadas `db.exec(sql, [...params])` migradas a `db.prepare(sql).run(...params)` — `better-sqlite3` no acepta params como segundo argumento de `exec()`.
+- **Error handler incompleto**: `catch` de `procesarGuia` no tenía `else` para errores no-transientes ni max-retries, dejando entradas en status `generando` indefinidamente.
+- **Guard en merge loop**: se omite upsert de guía si la entrada está en `generando` o `error_guia` para no sobrescribir progreso activo.
+
+### Changed
+- **`package.json`**: agregado `better-sqlite3` como dependencia.
+- **`Dockerfile`**: agregado `python3 make g++` para compilación nativa de `better-sqlite3`.
+
 ## 2026-07-08
 
 ### Added

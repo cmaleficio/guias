@@ -24,7 +24,7 @@ Integration between ICG (pharma distributor ERP) and Farma Patria (Venezuelan go
 
 | Command | Purpose |
 |---------|---------|
-| `node servicio-guias.mjs` | Web UI on port 9001 for batch guide generation (SSE events) |
+| `node servicio-guias.mjs` | Web UI on port 9001 — two views: `/` (manual batch SSE), `/dashboard` (auto-polling ZAVF) |
 | `node batch-guias.mjs [--combine-pdf] ...` | CLI batch processor; `--combine-pdf` generates combined PDF via Puppeteer |
 | `node --check pdf-utils.mjs` | Validate the PDF utility module |
 
@@ -42,6 +42,8 @@ No linter, formatter, typechecker, or CI configured.
 - **`PRUEBA=True`** in `.env` — some code paths check this env var.
 - **PDF combining** via Puppeteer + `pdf-lib` (`pdf-utils.mjs`). Chromium viene con Puppeteer.
 - **Chrome HTTPS flag**: `lanzarBrowser()` en `pdf-utils.mjs` requiere `--disable-features=HttpsFirstModeForVulnerableSites,HttpsFirstBalancedMode,HttpsOnlyMode,HttpsUpgrades` porque Chrome bloquea `http://sicm.gob.ve` con `ERR_BLOCKED_BY_CLIENT` (el dominio no tiene HTTPS en puerto 443).
+- **SQLite** (`data/facturas.db`): better-sqlite3用于dashboard自动模式持久化状态。Schema: tabla `facturas` con `key` (ZAVF-NNNNNN) como PK, tabla `config` con `polling_enabled`.
+- **Polling toggle**: persistido en SQLite (`config.polling_enabled`). Al pausar, el merge de facturas sigue corriendo pero no se despachan guías/PDFs nuevas.
 
 ## Architecture
 
@@ -59,3 +61,7 @@ public/index.html              → Single-page Vue 3 app (no build)
 ## Legacy (root directory)
 
 `facguias.php` is a **CodeIgniter controller** (`Facguias` extends `CI_Controller`). It connects to the same MSSQL DB but uses MySQLi-style queries (not the mssql package). This file is not used by the modern API.
+
+## Rules
+
+- **No modificar `API_FarmaPatria-ICG/` para nuevos desarrollos.** Todo nuevo feature va en `servicio-guias.mjs`, `pdf-utils.mjs` o nuevos archivos en la raíz. El API Express es de solo lectura.

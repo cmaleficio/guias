@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "better-sqlite3": "^12.11.1",
     "pdf-lib": "^1.17.1",
     "puppeteer": "23.6.1"
   }
