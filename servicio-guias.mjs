@@ -18,6 +18,28 @@ let jobCounter = 0;
 const MAX_CONCURRENT_GUIAS = 3;
 const MAX_CONCURRENT_PDFS = 2;
 
+// ─── Log Buffer ──────────────────────────────────────────
+const LOG_BUFFER_MAX = 500;
+const logBuffer = [];
+const logSSEClients = new Set();
+
+function pushLog(level, ...args) {
+  const message = args.map(a => (typeof a === 'string') ? a : JSON.stringify(a)).join(' ');
+  const entry = { timestamp: new Date().toISOString(), level, message };
+  logBuffer.push(entry);
+  if (logBuffer.length > LOG_BUFFER_MAX) logBuffer.shift();
+  for (const send of logSSEClients) {
+    try { send(entry); } catch { logSSEClients.delete(send); }
+  }
+}
+
+const origLog = console.log.bind(console);
+const origWarn = console.warn.bind(console);
+const origError = console.error.bind(console);
+console.log = (...args) => { origLog(...args); pushLog('info', ...args); };
+console.warn = (...args) => { origWarn(...args); pushLog('warn', ...args); };
+console.error = (...args) => { origError(...args); pushLog('error', ...args); };
+
 // ─── SQLite ────────────────────────────────────────────────
 const DB_DIR = path.join(__dirname, 'data');
 const DB_PATH = path.join(DB_DIR, 'facturas.db');
@@ -83,10 +105,14 @@ const dbGetAllFacturas = (estado = '', q = '') => {
   const params = [];
   const wheres = [];
   if (estado) {
-    const estados = estado.split(',');
-    const placeholders = estados.map(() => '?').join(',');
-    wheres.push(`estatus_guia IN (${placeholders})`);
-    params.push(...estados);
+    if (estado === 'error_pdf') {
+      wheres.push("pdf_listo = 0 AND intentos_pdf >= max_intentos_pdf AND estatus_guia IN ('generada','aprobada')");
+    } else {
+      const estados = estado.split(',');
+      const placeholders = estados.map(() => '?').join(',');
+      wheres.push(`estatus_guia IN (${placeholders})`);
+      params.push(...estados);
+    }
   }
   if (q) {
     wheres.push("(key LIKE ? OR cliente LIKE ?)");
@@ -158,6 +184,18 @@ const dbGetPollingEnabled = () => {
 
 const dbSetPollingEnabled = (enabled) => {
   db.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('polling_enabled', ?)").run(enabled ? 'true' : 'false');
+};
+
+const reconciliarPdfs = () => {
+  const rows = db.prepare("SELECT key, pdf_path FROM facturas WHERE pdf_listo = 1 AND pdf_path IS NOT NULL").all();
+  let corregidos = 0;
+  for (const r of rows) {
+    if (!fs.existsSync(r.pdf_path)) {
+      db.prepare("UPDATE facturas SET pdf_listo = 0, intentos_pdf = 0, ultimo_error_pdf = 'Archivo no encontrado en disco (reconciliación)' WHERE key = ?").run(r.key);
+      corregidos++;
+    }
+  }
+  if (corregidos > 0) console.log(`[${ts()}] Reconciliación: ${corregidos} facturas corregidas (pdf_listo=1 pero sin archivo)`);
 };
 
 // ─── Polling ──────────────────────────────────────────────
@@ -291,15 +329,23 @@ async function procesarPdf(entry) {
 
 async function pollFacturas() {
   try {
-    const facturasRes = await fetch(`${API_URL}/api/facturas/obtenerFacturasVentas?limit=200`, { signal: AbortSignal.timeout(15000) });
+    const facturasRes = await fetch(`${API_URL}/api/facturas/obtenerFacturasVentas?limit=2000`, { signal: AbortSignal.timeout(30000) });
     if (!facturasRes.ok) return;
     const facturasData = await facturasRes.json();
     const facturas = facturasData.facturas || [];
 
-    const guiasRes = await fetch(`${API_URL}/api/guia/listar?limit=500`, { signal: AbortSignal.timeout(15000) });
-    if (!guiasRes.ok) return;
-    const guiasData = await guiasRes.json();
-    const guias = guiasData.guias || [];
+    const GUIAS_PAGE_SIZE = 5000;
+    let guias = [];
+    let guiaPage = 1;
+    let guiaTotalPages = 1;
+    while (guiaPage <= guiaTotalPages) {
+      const guiasRes = await fetch(`${API_URL}/api/guia/listar?limit=${GUIAS_PAGE_SIZE}&page=${guiaPage}`, { signal: AbortSignal.timeout(30000) });
+      if (!guiasRes.ok) break;
+      const guiasData = await guiasRes.json();
+      guias = guias.concat(guiasData.guias || []);
+      guiaTotalPages = guiasData.totalPages || 1;
+      guiaPage++;
+    }
 
     for (const f of facturas) {
       // Solo procesar ZAVF
@@ -349,6 +395,7 @@ async function pollFacturas() {
   }
 }
 
+reconciliarPdfs();
 setInterval(pollFacturas, POLL_INTERVAL);
 pollFacturas();
 
@@ -720,7 +767,7 @@ function servirDashboard(res) {
 <title>Dashboard — Guías SICM</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f1f5f9; color: #1e293b; min-height: 100vh; padding: 20px; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f1f5f9; color: #1e293b; min-height: 100vh; padding: 20px; padding-bottom: 80px; }
   .card { background: #fff; border-radius: 16px; box-shadow: 0 4px 24px rgba(0,0,0,.08); width: 100%; max-width: 1200px; margin: 0 auto; padding: 24px; }
   h1 { font-size: 1.25rem; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 10px; }
   h1 small { font-size: .75rem; font-weight: 400; color: #64748b; }
@@ -741,6 +788,9 @@ function servirDashboard(res) {
   .tabla-wrap { overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 10px; }
   table { width: 100%; border-collapse: collapse; font-size: .82rem; }
   th { background: #f8fafc; padding: 10px 12px; text-align: left; font-weight: 600; color: #475569; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { background: #e2e8f0; }
+  th.sortable .arrow { font-size: .65rem; margin-left: 4px; color: #2563eb; }
   td { padding: 8px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
   tr:hover { background: #f8fafc; }
   .badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px; font-size: .75rem; font-weight: 600; }
@@ -757,8 +807,9 @@ function servirDashboard(res) {
   .btn-danger:hover { background: #b91c1c; border-color: #b91c1c; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
   .btn-sm { padding: 3px 8px; font-size: .72rem; }
-  .acciones { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
-  .acciones .sep { flex: 1; }
+  .sticky-bar { position: fixed; bottom: 0; left: 0; right: 0; z-index: 100; display: flex; align-items: center; gap: 10px; padding: 12px 24px; background: rgba(255,255,255,.92); backdrop-filter: blur(12px); border-top: 1px solid #e2e8f0; box-shadow: 0 -4px 20px rgba(0,0,0,.08); font-size: .82rem; flex-wrap: wrap; }
+  .sticky-bar .sep { flex: 1; }
+  .sticky-bar .sel-info { font-weight: 600; color: #475569; }
   .log { margin-top: 12px; max-height: 200px; overflow-y: auto; font-size: .78rem; font-family: 'SF Mono', 'Cascadia Code', monospace; background: #0f172a; color: #e2e8f0; padding: 12px 14px; border-radius: 10px; }
   .log div { padding: 2px 0; }
   .log .ok { color: #4ade80; } .log .err { color: #f87171; } .log .info { color: #94a3b8; }
@@ -780,6 +831,36 @@ function servirDashboard(res) {
   .btn-toggle.on:hover { background: #bbf7d0; }
   .btn-toggle.off { background: #fef2f2; color: #dc2626; border-color: #fca5a5; }
   .btn-toggle.off:hover { background: #fecaca; }
+  .tabla-wrap { transition: margin-right .2s; }
+  .tabla-wrap.panel-open { margin-right: 340px; }
+  .console-panel { width: 340px; min-width: 250px; max-width: 50vw; border-left: 1px solid #e2e8f0; display: flex; flex-direction: column; background: #fff; position: fixed; top: 0; right: 0; bottom: 56px; z-index: 90; box-shadow: -2px 0 12px rgba(0,0,0,.06); }
+  .console-resize-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 10; }
+  .console-resize-handle:hover, .console-resize-handle.active { background: #3b82f6; opacity: .5; }
+  .console-header { padding: 10px 14px; border-bottom: 1px solid #e2e8f0; font-size: .78rem; font-weight: 600; color: #475569; display: flex; align-items: center; gap: 8px; flex-shrink: 0; background: #f8fafc; }
+  .console-header .sys-stats { font-weight: 400; color: #94a3b8; font-size: .72rem; margin-left: auto; }
+  .console-header .close-btn { cursor: pointer; color: #94a3b8; font-size: 1rem; padding: 2px 6px; border-radius: 4px; }
+  .console-header .close-btn:hover { background: #fee2e2; color: #dc2626; }
+  .console-body { flex: 1; overflow-y: auto; overflow-x: hidden; font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace; font-size: 11.5px; line-height: 1.5; padding: 8px 12px; background: #1e293b; color: #e2e8f0; }
+  .console-body .log-line { white-space: pre-wrap; word-break: break-all; }
+  .console-body .log-line.info { color: #94a3b8; }
+  .console-body .log-line.warn { color: #fbbf24; }
+  .console-body .log-line.error { color: #f87171; }
+  .console-body .log-time { color: #475569; margin-right: 6px; }
+  .console-toggle { position: fixed; right: 12px; bottom: 70px; z-index: 200; background: #1e293b; color: #e2e8f0; border: none; border-radius: 8px; padding: 8px 12px; cursor: pointer; font-size: 1.1rem; box-shadow: 0 2px 12px rgba(0,0,0,.15); }
+  .console-toggle:hover { background: #334155; }
+  .pagination-bar { display: flex; align-items: center; gap: 8px; padding: 8px 0; font-size: .8rem; color: #64748b; flex-wrap: wrap; }
+  .pagination-bar .page-info { margin-right: auto; }
+  .pagination-bar .page-btns { display: flex; gap: 4px; }
+  .pagination-bar .page-btn { padding: 4px 10px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; cursor: pointer; font-size: .78rem; color: #475569; }
+  .pagination-bar .page-btn:hover { background: #f1f5f9; }
+  .pagination-bar .page-btn.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .pagination-bar .page-btn:disabled { opacity: .4; cursor: not-allowed; }
+  .pagination-bar select { padding: 4px 8px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: .78rem; background: #fff; color: #475569; }
+  @media (max-width: 768px) {
+    .tabla-wrap.panel-open { margin-right: 0 !important; }
+    .console-panel { width: 100% !important; max-width: 100% !important; height: 40vh; border-left: none; border-top: 1px solid #e2e8f0; top: auto; bottom: 56px; right: 0; left: 0; }
+    .console-resize-handle { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -804,7 +885,7 @@ function servirDashboard(res) {
   <p class="sub" id="lastUpdate">Actualizando...</p>
 
   <div class="filtros">
-    <select id="filtroEstado" onchange="cargar()">
+    <select id="filtroEstado" onchange="currentPage=1;cargar()">
       <option value="">Todas</option>
       <option value="pendiente">Pendientes</option>
       <option value="generando">Generando</option>
@@ -812,7 +893,7 @@ function servirDashboard(res) {
       <option value="error_guia">Error gu&iacute;a</option>
       <option value="error_pdf">Error PDF</option>
     </select>
-    <input type="text" id="busqueda" placeholder="Buscar serie, n&uacute;mero o cliente..." oninput="cargar()">
+    <input type="text" id="busqueda" placeholder="Buscar serie, n&uacute;mero o cliente..." oninput="currentPage=1;cargar()">
     <button class="btn btn-primary btn-sm" onclick="cargar()" style="padding:8px 16px">&#x1F504; Refrescar</button>
   </div>
 
@@ -826,12 +907,25 @@ function servirDashboard(res) {
     <span>PDFs pend.: <strong id="cPdfsPend">0</strong></span>
   </div>
 
-  <div class="tabla-wrap">
+  <div class="pagination-bar" id="paginationBar">
+    <span class="page-info" id="pageInfo">—</span>
+    <label style="font-size:.75rem;color:#94a3b8">Mostrar:</label>
+    <select id="pageSizeSelect" onchange="changePageSize(this.value)">
+      <option value="10">10</option>
+      <option value="20" selected>20</option>
+      <option value="30">30</option>
+      <option value="50">50</option>
+      <option value="100">100</option>
+    </select>
+    <div class="page-btns" id="pageBtns"></div>
+  </div>
+
+  <div class="tabla-wrap panel-open" id="mainTabla">
     <table>
       <thead><tr>
         <th class="check-col"><input type="checkbox" id="selectAll" onchange="toggleAll()"></th>
-        <th>Doc</th>
-        <th>Fecha</th>
+        <th class="sortable" onclick="toggleSort('doc')">Doc <span class="arrow" id="arrowDoc"></span></th>
+        <th class="sortable" onclick="toggleSort('fecha')">Fecha <span class="arrow" id="arrowFecha"></span></th>
         <th>Cliente</th>
         <th>Gu&iacute;a</th>
         <th>PDF</th>
@@ -841,19 +935,33 @@ function servirDashboard(res) {
     </table>
   </div>
 
-  <div class="acciones">
-    <button class="btn btn-primary" id="btnGenerarSel" onclick="generarSeleccionadas()" disabled>&#x26A1; Generar seleccionadas</button>
-    <button class="btn btn-danger" id="btnReintentarSel" onclick="reintentarSeleccionadas()" disabled>&#x21BB; Reintentar seleccionadas</button>
-    <button class="btn" onclick="reintentarTodos()" id="btnReintentarTodos">&#x21BB; Reintentar todos los errores</button>
-    <span class="sep"></span>
-    <button class="btn" id="btnDescargarPDFs" onclick="descargarPDFs()" disabled>&#x1F4E5; Descargar PDFs (<span id="selPdfCount">0</span>)</button>
-    <button class="btn" id="btnCombinar" onclick="combinarPDFs()" disabled>&#x1F4E6; Combinar en PDF (<span id="selCombCount">0</span>)</button>
-  </div>
-
   <div id="resultBox" style="margin-top:12px;display:none"></div>
 
   <div class="log" id="log" style="display:none"></div>
 </div>
+
+<div class="console-panel" id="consolePanel">
+  <div class="console-resize-handle" id="consoleResize"></div>
+  <div class="console-header">
+    <span>&#x1F4AC; Consola</span>
+    <span class="sys-stats" id="sysStats">&mdash;</span>
+    <span class="close-btn" onclick="toggleConsole()" title="Ocultar">&times;</span>
+  </div>
+  <div class="console-body" id="consoleBody"></div>
+</div>
+
+<div class="sticky-bar" id="stickyBar">
+  <button class="btn btn-primary" id="btnGenerarSticky" onclick="generarSeleccionadas()" disabled>&#x26A1; Generar</button>
+  <button class="btn btn-danger" id="btnReintSticky" onclick="reintentarSeleccionadas()" disabled>&#x21BB; Reintentar</button>
+  <button class="btn" onclick="reintentarTodos()" id="btnReintentarTodos">&#x21BB; Todos</button>
+  <span class="sep"></span>
+  <span class="sel-info" id="stickySelInfo">0 seleccionadas</span>
+  <span style="color:#94a3b8" id="stickyPdfInfo">0 con PDF</span>
+  <span class="sep"></span>
+  <button class="btn" id="btnPdfSticky" onclick="descargarPDFs()" disabled>&#x1F4E5; Descargar (<span id="selPdfCount">0</span>)</button>
+  <button class="btn" id="btnCombSticky" onclick="combinarPDFs()" disabled>&#x1F4E6; Combinar (<span id="selCombCount">0</span>)</button>
+</div>
+<button class="console-toggle" id="consoleToggle" onclick="toggleConsole()" title="Mostrar consola">&#x1F4AC;</button>
 
 <script>
 const STATUS = { web: 'checking', api: 'checking' };
@@ -934,7 +1042,11 @@ async function togglePolling() {
 
 let facturasCache = [];
 let selectedKeys = new Set();
+let sortField = null;
+let sortDir = 'asc';
 let pollTimer = null;
+let currentPage = 1;
+let pageSize = 20;
 
 const estadoBadge = (est) => {
   const map = { pendiente: ['badge-pendiente', '&#x23F3; Pend.'], generando: ['badge-generando', '&#x1F504; Gen.'], generada: ['badge-generada', '&#x2705; Gen.'], aprobada: ['badge-aprobada', '&#x2705; Apr.'], error_guia: ['badge-error', '&#x274C; Error'], anulada: ['badge-error', '&#x1F6AB; Anul.'] };
@@ -947,19 +1059,42 @@ function render() {
   const estado = document.getElementById('filtroEstado').value;
   const q = document.getElementById('busqueda').value.trim().toLowerCase();
   let filtered = facturasCache;
-  if (estado) {
+  if (estado === 'error_pdf') {
+    filtered = filtered.filter(f => f.pdf_listo === 0 && (f.intentos_pdf || 0) >= (f.max_intentos_pdf || 10) && (f.estatus_guia === 'generada' || f.estatus_guia === 'aprobada'));
+  } else if (estado) {
     const estados = estado.split(',');
     filtered = filtered.filter(f => estados.includes(f.estatus_guia));
   }
   if (q) filtered = filtered.filter(f => f.key.toLowerCase().includes(q) || (f.cliente || '').toLowerCase().includes(q));
 
+  if (sortField) {
+    filtered = [...filtered].sort((a, b) => {
+      let va, vb;
+      if (sortField === 'doc') {
+        va = parseInt(a.key.split('-')[1]) || 0;
+        vb = parseInt(b.key.split('-')[1]) || 0;
+      } else {
+        va = a.fecha ? new Date(a.fecha).getTime() : 0;
+        vb = b.fecha ? new Date(b.fecha).getTime() : 0;
+      }
+      return sortDir === 'asc' ? va - vb : vb - va;
+    });
+  }
+
   if (filtered.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" class="empty">No hay facturas que coincidan con los filtros</td></tr>';
+    renderPagination(0, 0, 0);
     return;
   }
 
+  const totalFiltered = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  if (currentPage > totalPages) currentPage = totalPages;
+  const startIdx = (currentPage - 1) * pageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
   let html = '';
-  for (const f of filtered) {
+  for (const f of pageItems) {
     const checked = selectedKeys.has(f.key) ? 'checked' : '';
     const intentosGuia = f.intentos_guia || 0;
     const maxGuia = f.max_intentos_guia || 10;
@@ -992,8 +1127,113 @@ function render() {
       '</tr>';
   }
   tbody.innerHTML = html;
+  renderPagination(totalFiltered, totalPages, startIdx);
   actualizarSeleccion();
 }
+
+// ─── Pagination ────────────────────────────────────────
+function renderPagination(totalFiltered, totalPages, startIdx) {
+  const info = document.getElementById('pageInfo');
+  const btns = document.getElementById('pageBtns');
+  if (!info || !btns) return;
+  const endIdx = Math.min(startIdx + pageSize, totalFiltered);
+  info.textContent = totalFiltered === 0 ? 'Sin resultados' : (startIdx + 1) + '-' + endIdx + ' de ' + totalFiltered;
+  let html = '<button class="page-btn" onclick="goToPage(' + (currentPage - 1) + ')"' + (currentPage <= 1 ? ' disabled' : '') + '>&laquo;</button>';
+  const maxVisible = 5;
+  let startPage = Math.max(1, currentPage - Math.floor(maxVisible / 2));
+  let endPage = Math.min(totalPages, startPage + maxVisible - 1);
+  if (endPage - startPage < maxVisible - 1) startPage = Math.max(1, endPage - maxVisible + 1);
+  for (let i = startPage; i <= endPage; i++) {
+    html += '<button class="page-btn' + (i === currentPage ? ' active' : '') + '" onclick="goToPage(' + i + ')">' + i + '</button>';
+  }
+  html += '<button class="page-btn" onclick="goToPage(' + (currentPage + 1) + ')"' + (currentPage >= totalPages ? ' disabled' : '') + '>&raquo;</button>';
+  btns.innerHTML = html;
+}
+
+function goToPage(page) {
+  currentPage = page;
+  render();
+}
+
+function changePageSize(val) {
+  pageSize = parseInt(val) || 20;
+  currentPage = 1;
+  render();
+}
+
+// ─── Console Panel ─────────────────────────────────────
+let consoleVisible = true;
+let consoleSSE = null;
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function initConsole() {
+  const body = document.getElementById('consoleBody');
+  if (!body || consoleSSE) return;
+  consoleSSE = new EventSource('/api/dashboard/logs');
+  consoleSSE.onmessage = (e) => {
+    try {
+      const entry = JSON.parse(e.data);
+      const div = document.createElement('div');
+      div.className = 'log-line ' + entry.level;
+      const time = new Date(entry.timestamp).toLocaleTimeString('es-VE');
+      div.innerHTML = '<span class="log-time">' + time + '</span>' + escapeHtml(entry.message);
+      body.appendChild(div);
+      while (body.children.length > 500) body.removeChild(body.firstChild);
+      if (body.scrollHeight - body.scrollTop - body.clientHeight < 100) {
+        body.scrollTop = body.scrollHeight;
+      }
+    } catch {}
+  };
+  consoleSSE.onerror = () => {};
+}
+
+function toggleConsole() {
+  const panel = document.getElementById('consolePanel');
+  const toggle = document.getElementById('consoleToggle');
+  const tw = document.getElementById('mainTabla');
+  consoleVisible = !consoleVisible;
+  if (panel) panel.style.display = consoleVisible ? 'flex' : 'none';
+  if (toggle) toggle.style.display = consoleVisible ? 'none' : 'block';
+  if (tw) tw.classList.toggle('panel-open', consoleVisible);
+}
+
+let sysStatsTimer = null;
+async function updateSysStats() {
+  try {
+    const res = await fetch('/api/dashboard/stats');
+    const data = await res.json();
+    const el = document.getElementById('sysStats');
+    if (el) el.textContent = 'Pend: ' + (data.pendientes || 0) + ' | Gen: ' + (data.generando || 0) + ' | Poll: ' + (data.polling ? 'ON' : 'OFF');
+  } catch {}
+}
+
+// ─── Resize Handle ─────────────────────────────────────
+(function() {
+  const handle = document.getElementById('consoleResize');
+  const panel = document.getElementById('consolePanel');
+  if (!handle || !panel) return;
+  let startX, startW;
+  handle.addEventListener('mousedown', (e) => {
+    startX = e.clientX;
+    startW = panel.offsetWidth;
+    handle.classList.add('active');
+    const onMove = (e) => {
+      const dx = startX - e.clientX;
+      const newW = Math.max(250, Math.min(window.innerWidth * 0.5, startW + dx));
+      panel.style.width = newW + 'px';
+    };
+    const onUp = () => {
+      handle.classList.remove('active');
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+})();
 
 async function cargar() {
   document.getElementById('lastUpdate').textContent = 'Actualizando...';
@@ -1017,6 +1257,9 @@ async function cargar() {
     fetchPollingStatus();
   } catch {}
   document.getElementById('lastUpdate').textContent = 'Actualizado: ' + new Date().toLocaleTimeString('es-VE');
+  if (!consoleSSE) initConsole();
+  updateSysStats();
+  if (!sysStatsTimer) sysStatsTimer = setInterval(updateSysStats, 5000);
 }
 
 function toggleAll() {
@@ -1031,6 +1274,19 @@ function toggleRow(el) {
   actualizarSeleccion();
 }
 
+function toggleSort(field) {
+  if (sortField === field) {
+    if (sortDir === 'asc') sortDir = 'desc';
+    else { sortField = null; sortDir = 'asc'; }
+  } else {
+    sortField = field;
+    sortDir = 'asc';
+  }
+  document.getElementById('arrowDoc').textContent = sortField === 'doc' ? (sortDir === 'asc' ? '\u25B2' : '\u25BC') : '';
+  document.getElementById('arrowFecha').textContent = sortField === 'fecha' ? (sortDir === 'asc' ? '\u25B2' : '\u25BC') : '';
+  render();
+}
+
 function actualizarSeleccion() {
   document.querySelectorAll('.row-check').forEach(cb => {
     if (cb.checked) selectedKeys.add(cb.dataset.key);
@@ -1038,13 +1294,15 @@ function actualizarSeleccion() {
   });
   const sel = selectedKeys.size;
   const selPdf = facturasCache.filter(f => selectedKeys.has(f.key) && f.pdf_listo).length;
-  document.getElementById('btnGenerarSel').disabled = sel === 0;
-  document.getElementById('btnReintentarSel').disabled = sel === 0;
-  document.getElementById('selPdfCount').textContent = selPdf;
-  document.getElementById('btnDescargarPDFs').disabled = selPdf === 0;
-  const selComb = facturasCache.filter(f => selectedKeys.has(f.key) && f.pdf_listo).length;
-  document.getElementById('selCombCount').textContent = selComb;
-  document.getElementById('btnCombinar').disabled = selComb < 2;
+  const el = (id) => document.getElementById(id);
+  if (el('stickySelInfo')) el('stickySelInfo').textContent = sel + ' seleccionada' + (sel !== 1 ? 's' : '');
+  if (el('stickyPdfInfo')) el('stickyPdfInfo').textContent = selPdf + ' con PDF';
+  if (el('btnGenerarSticky')) el('btnGenerarSticky').disabled = sel === 0;
+  if (el('btnReintSticky')) el('btnReintSticky').disabled = sel === 0;
+  if (el('selPdfCount')) el('selPdfCount').textContent = selPdf;
+  if (el('btnPdfSticky')) el('btnPdfSticky').disabled = selPdf === 0;
+  if (el('selCombCount')) el('selCombCount').textContent = selPdf;
+  if (el('btnCombSticky')) el('btnCombSticky').disabled = selPdf < 2;
 }
 
 async function reintentar(key, tipo) {
@@ -1093,16 +1351,16 @@ function descargarPDFs() {
 async function combinarPDFs() {
   const keys = facturasCache.filter(f => selectedKeys.has(f.key) && f.pdf_listo).map(f => f.key);
   if (keys.length < 2) return;
-  document.getElementById('btnCombinar').disabled = true;
-  document.getElementById('btnCombinar').textContent = 'Combinando...';
+  document.getElementById('btnCombSticky').disabled = true;
+  document.getElementById('btnCombSticky').innerHTML = '&#x1F4E6; Combinando...';
   try {
     const res = await fetch('/api/dashboard/combinar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys }) });
     const data = await res.json();
     if (data.path) window.open(data.path, '_blank');
     else alert('Error: ' + (data.error || 'No se pudo combinar'));
   } catch (e) { alert('Error: ' + e.message); }
-  document.getElementById('btnCombinar').disabled = false;
-  document.getElementById('btnCombinar').innerHTML = '&#x1F4E6; Combinar en PDF (<span id="selCombCount">' + keys.length + '</span>)';
+  document.getElementById('btnCombSticky').disabled = false;
+  document.getElementById('btnCombSticky').innerHTML = '&#x1F4E6; Combinar (<span id="selCombCount">' + keys.length + '</span>)';
 }
 
 fetchPollingStatus();
@@ -1341,6 +1599,19 @@ const server = http.createServer((req, res) => {
       try {
         const { key, tipo } = JSON.parse(body);
         dbResetearIntentos(key, tipo);
+        const updated = dbGetFactura(key);
+        if (updated) {
+          if (tipo === 'guia') {
+            db.prepare("UPDATE facturas SET estatus_guia = 'generando', intentos_guia = intentos_guia + 1, actualizada = ? WHERE key = ?").run(new Date().toISOString(), key);
+            updated.estatus_guia = 'generando';
+            updated.intentos_guia = (updated.intentos_guia || 0) + 1;
+            programarProcesamientoGuia(updated);
+          } else if (tipo === 'pdf') {
+            db.prepare('UPDATE facturas SET intentos_pdf = intentos_pdf + 1, actualizada = ? WHERE key = ?').run(new Date().toISOString(), key);
+            updated.intentos_pdf = (updated.intentos_pdf || 0) + 1;
+            programarProcesamientoPdf(updated);
+          }
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       } catch (e) {
@@ -1396,6 +1667,25 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (method === 'GET' && url.pathname === '/api/dashboard/logs') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    });
+    const backfill = logBuffer.slice(-100);
+    for (const entry of backfill) {
+      try { res.write(`data: ${JSON.stringify(entry)}\n\n`); } catch {}
+    }
+    const send = (entry) => {
+      try { res.write(`data: ${JSON.stringify(entry)}\n\n`); } catch {}
+    };
+    logSSEClients.add(send);
+    req.on('close', () => logSSEClients.delete(send));
+    return;
+  }
+
   if (method === 'POST' && url.pathname === '/api/dashboard/combinar') {
     let body = '';
     req.on('data', chunk => body += chunk);
@@ -1408,15 +1698,25 @@ const server = http.createServer((req, res) => {
           return;
         }
         const pdfPaths = [];
+        const missing = [];
         for (const key of keys) {
           const p = path.join(OUTPUT_DIR, 'pdfs', `${key}.pdf`);
-          if (fs.existsSync(p)) pdfPaths.push(p);
-          else {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `PDF no encontrado: ${key}`, key }));
-            return;
+          if (fs.existsSync(p)) {
+            pdfPaths.push(p);
+          } else {
+            missing.push(key);
           }
         }
+        if (missing.length > 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Faltan ${missing.length} PDF(s) en disco. Usa "Reintentar" para regenerarlos: ${missing.join(', ')}`, missingKeys: missing }));
+          return;
+        }
+        pdfPaths.sort((a, b) => {
+          const numA = parseInt(path.basename(a).replace(/\.pdf$/i, '').split('-').pop(), 10);
+          const numB = parseInt(path.basename(b).replace(/\.pdf$/i, '').split('-').pop(), 10);
+          return numB - numA;
+        });
         const { combinarPdfs } = await import('./pdf-utils.mjs');
         const timestamp = new Date().toISOString().replace(/[:.-]/g, '').slice(0, 14);
         const outputPath = path.join(OUTPUT_DIR, `guias-${timestamp}-${pdfPaths.length}.pdf`);

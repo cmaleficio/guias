@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-07-20
+
+### Fixed
+- **PDFs individuales ya no se borran al combinar** (`pdf-utils.mjs`): eliminado `fs.unlink` en `combinarPdfs()` que destruía los PDFs fuente después de cada combinación. Causaba que combinaciones futuras regeneraran todo desde SICM.
+- **Reconciliación BD/disco al startup** (`servicio-guias.mjs`): nueva función `reconciliarPdfs()` que verifica que todos los registros con `pdf_listo=1` tengan su archivo en disco. Si falta, resetea a `pdf_listo=0` para regeneración vía polling. Corrigió 119 facturas inconsistentes al implementarse.
+- **Validación temprana en `/api/dashboard/combinar`**: ahora chequea TODOS los archivos antes de procesar. Si faltan, responde con error claro listando los keys faltantes, en vez de regenerar silenciosamente.
+
 ## 2026-07-18
 
 ### Added

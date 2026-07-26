@@ -110,9 +110,6 @@ export async function combinarPdfs(pdfPaths, outputPath) {
   const bytes = await combinedPdf.save();
   await writeFile(outputPath, bytes);
 
-  for (const pdfPath of pdfPaths) {
-    try { await fs.unlink(pdfPath); } catch { }
-  }
 }
 
 function extraerRef(u) {

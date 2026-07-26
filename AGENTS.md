@@ -44,6 +44,8 @@ No linter, formatter, typechecker, or CI configured.
 - **Chrome HTTPS flag**: `lanzarBrowser()` en `pdf-utils.mjs` requiere `--disable-features=HttpsFirstModeForVulnerableSites,HttpsFirstBalancedMode,HttpsOnlyMode,HttpsUpgrades` porque Chrome bloquea `http://sicm.gob.ve` con `ERR_BLOCKED_BY_CLIENT` (el dominio no tiene HTTPS en puerto 443).
 - **SQLite** (`data/facturas.db`): better-sqlite3用于dashboard自动模式持久化状态。Schema: tabla `facturas` con `key` (ZAVF-NNNNNN) como PK, tabla `config` con `polling_enabled`.
 - **Polling toggle**: persistido en SQLite (`config.polling_enabled`). Al pausar, el merge de facturas sigue corriendo pero no se despachan guías/PDFs nuevas.
+- **Startup reconciliation**: `reconciliarPdfs()` al iniciar verifica que todo `pdf_listo=1` tenga archivo en disco. Si falta, resetea a `pdf_listo=0` para regeneración vía polling.
+- **Combinar no destruye PDFs**: `combinarPdfs()` en `pdf-utils.mjs` ya no borra los PDFs fuente. El endpoint `/api/dashboard/combinar` valida todos los archivos primero y reporta error si faltan, sin regenerar.
 
 ## Architecture
 
@@ -65,3 +67,4 @@ public/index.html              → Single-page Vue 3 app (no build)
 ## Rules
 
 - **No modificar `API_FarmaPatria-ICG/` para nuevos desarrollos.** Todo nuevo feature va en `servicio-guias.mjs`, `pdf-utils.mjs` o nuevos archivos en la raíz. El API Express es de solo lectura.
+- **Consola: timeout máximo de 60s por ejecución.** Al ejecutar cualquier comando de consola (node server, npm scripts, etc.), usar un timeout máximo de 60000ms. Si el proceso no termina, detenerlo, evaluar la salida, y continuar. No dejarse bloqueado en una ejecución de consola indefinidamente.

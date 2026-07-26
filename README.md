@@ -150,7 +150,9 @@ En la parte superior del dashboard:
 | **↻ Reintentar** | Resetea errores de las facturas seleccionadas |
 | **↻ Reintentar todos** | Resetea TODOS los errores (guía y PDF) en el sistema |
 | **📥 Descargar PDFs** | Descarga el PDF combinado de las facturas seleccionadas con PDF listo |
-| **📦 Combinar en PDF** | Combina los PDFs seleccionados en un solo archivo |
+| **📦 Combinar en PDF** | Combina los PDFs seleccionados en un solo archivo (no borra los individuales) |
+
+> **Nota:** Combinar PDF **no elimina** los PDFs individuales. Se conservan en `output/pdfs/` para futuras combinaciones. Si faltan archivos en disco, el endpoint responde con error listando los keys faltantes — usa "Reintentar" para regenerarlos.
 
 ### Estadísticas (counters)
 
