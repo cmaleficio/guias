@@ -3,4 +3,6 @@ output/
 output/*.pdf
 output/temp-*/
 test-pdf.pdf
+data/
 .dockerignore
+*.log

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-07-27
+
+### Removed
+- **API_FarmaPatria-ICG eliminado**: el proyecto ahora consta solo de los servicios raíz (`servicio-guias.mjs`, `batch-guias.mjs`, `pdf-utils.mjs`). El API Express externa corre en `192.168.0.14:3020` como servicio independiente.
+
+### Added
+- **Browser pool reutilizable** (`pdf-utils.mjs`): nueva clase `BrowserPool` con 2 browsers Chromium persistentes. Reemplaza la creación de un browser nuevo por cada PDF. Impacto: ~2 lanzamientos en vez de ~200 para 100 guías.
+- **Retry con backoff exponencial** (`batch-guias.mjs`, `servicio-guias.mjs`): nueva función `withRetry()` con 3 intentos y delays 2s/4s/8s. Envuelve llamadas API a generar/aprobar guías.
+- **Delay configurable entre guías**: `--delay` (default 500ms) en `batch-guias.mjs` y `DELAY_BETWEEN_GUIAS_MS` en `servicio-guias.mjs` para no saturar SICM/API.
+
+### Fixed
+- **Delay saltado por `continue`**: el delay entre guías en `procesarJob()` no se ejecutaba en guías exitosas porque los `continue` saltaban el código. Corregido moviendo el delay al inicio del loop con flag de primera iteración.
+
 ## 2026-07-20
 
 ### Fixed

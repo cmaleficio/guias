@@ -15,6 +15,7 @@ const args = parseArgs({
     'file': { type: 'string' },
     'combine-pdf': { type: 'boolean', default: false },
     'output-dir': { type: 'string' },
+    'delay': { type: 'string', default: '500' },
   },
   allowPositionals: true,
 });
@@ -25,6 +26,20 @@ const GENERATE_ONLY = args.values['generate-only'];
 const NO_OPEN = args.values['no-open'];
 const COMBINE_PDF = args.values['combine-pdf'];
 const OUTPUT_DIR = args.values['output-dir'] || join(__dirname, 'output');
+const DELAY_MS = parseInt(args.values['delay']) || 500;
+
+const withRetry = async (fn, { maxAttempts = 3, baseDelay = 2000, isRetryable = () => true } = {}) => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isRetryable(err)) throw err;
+      const delay = baseDelay * Math.pow(2, attempt - 1);
+      process.stdout.write(`\n  (retry ${attempt}/${maxAttempts} in ${delay}ms — ${err.message})\n`);
+      await new Promise(r => setTimeout(r, delay));
+    }
+  }
+};
 
 function extraerPares(lista) {
   const pares = [];
@@ -94,8 +109,9 @@ async function procesarFactura({ serie, numero }, stats) {
 
   process.stdout.write(`  → ${docRef}: generando... `);
 
-  const genRes = await apiPost(
-    `/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`,
+  const genRes = await withRetry(() =>
+    apiPost(`/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`),
+    { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') || err.message?.includes('502') }
   );
 
   if (genRes.ok) {
@@ -110,7 +126,10 @@ async function procesarFactura({ serie, numero }, stats) {
     }
 
     process.stdout.write(`    → ${docRef}: aprobando... `);
-    const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
+    const aprRes = await withRetry(() =>
+      apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+      { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+    );
     if (aprRes.ok) {
       stats.aprobadas++;
       stats.links.push(link);
@@ -149,7 +168,10 @@ async function procesarFactura({ serie, numero }, stats) {
     }
 
     process.stdout.write(`    → ${docRef}: aprobando... `);
-    const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
+    const aprRes = await withRetry(() =>
+      apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+      { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+    );
     if (aprRes.ok) {
       stats.aprobadas++;
       stats.links.push(link);
@@ -172,7 +194,12 @@ async function processQueue(facturas, concurrency) {
   let idx = 0;
 
   async function worker() {
+    let primera = true;
     while (idx < facturas.length) {
+      if (!primera && DELAY_MS > 0) {
+        await new Promise(r => setTimeout(r, DELAY_MS));
+      }
+      primera = false;
       const factura = facturas[idx++];
       await procesarFactura(factura, stats);
     }
@@ -230,6 +257,7 @@ async function main() {
     console.error('    --file <path>          Leer facturas de un archivo');
     console.error('    --combine-pdf          Combinar guías en un solo PDF (requiere wkhtmltopdf)');
     console.error('    --output-dir <path>    Directorio para PDFs (default: ./output)');
+    console.error('    --delay <ms>           Delay entre guías en ms (default: 500)');
     process.exit(1);
   }
 

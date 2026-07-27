@@ -11,6 +11,57 @@ const ts = () => new Date().toISOString().slice(11, 19);
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 
+class BrowserPool {
+  constructor(maxSize = 2) {
+    this.maxSize = maxSize;
+    this.active = new Set();
+    this.idle = [];
+    this.waiters = [];
+    this._created = 0;
+  }
+
+  async acquire() {
+    if (this.idle.length > 0) {
+      const b = this.idle.pop();
+      this.active.add(b);
+      return b;
+    }
+    if (this.active.size < this.maxSize) {
+      const b = await lanzarBrowser();
+      this.active.add(b);
+      this._created++;
+      return b;
+    }
+    return new Promise(r => this.waiters.push(r));
+  }
+
+  release(browser) {
+    this.active.delete(browser);
+    if (this.waiters.length > 0) {
+      const r = this.waiters.shift();
+      this.active.add(browser);
+      r(browser);
+    } else {
+      this.idle.push(browser);
+    }
+  }
+
+  async replace(browser) {
+    this.active.delete(browser);
+    await browser.close().catch(() => {});
+    const nb = await lanzarBrowser();
+    this.active.add(nb);
+    this._created++;
+    if (this.waiters.length > 0) {
+      this.waiters.shift()(nb);
+    } else {
+      this.idle.push(nb);
+    }
+  }
+}
+
+const pdfPool = new BrowserPool(2);
+
 async function lanzarBrowser() {
   return puppeteer.launch({
     headless: true,
@@ -21,11 +72,17 @@ async function lanzarBrowser() {
   });
 }
 
+async function conPagina(browser) {
+  const page = await browser.newPage();
+  await page.setUserAgent(UA);
+  return page;
+}
+
 export async function sicmHtmlToPdf(url, outputPath) {
-  const browser = await lanzarBrowser();
+  const browser = await pdfPool.acquire();
+  let page;
   try {
-    const page = await browser.newPage();
-    await page.setUserAgent(UA);
+    page = await conPagina(browser);
     await page.goto(url, { waitUntil: 'networkidle0', timeout: 9000 });
     await page.pdf({
       path: outputPath,
@@ -34,7 +91,8 @@ export async function sicmHtmlToPdf(url, outputPath) {
       margin: { top: 0, right: 0, bottom: 0, left: 0 },
     });
   } finally {
-    await browser.close();
+    if (page) await page.close().catch(() => {});
+    pdfPool.release(browser);
   }
 }
 
@@ -42,10 +100,10 @@ export async function sicmHtmlToPdfFromHtml(html, outputPath) {
   console.log(`[${ts()}] [PDF] Generando índice desde HTML...`);
   const tmpFile = join(tmpdir(), `sicm-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
   await writeFile(tmpFile, html, 'utf-8');
-  const browser = await lanzarBrowser();
+  const browser = await pdfPool.acquire();
+  let page;
   try {
-    const page = await browser.newPage();
-    await page.setUserAgent(UA);
+    page = await conPagina(browser);
     await page.goto(`file://${tmpFile}`, { waitUntil: 'networkidle0', timeout: 9000 });
     await page.pdf({
       path: outputPath,
@@ -55,7 +113,8 @@ export async function sicmHtmlToPdfFromHtml(html, outputPath) {
     });
     console.log(`[${ts()}] [PDF] Índice generado: ${outputPath}`);
   } finally {
-    await browser.close();
+    if (page) await page.close().catch(() => {});
+    pdfPool.release(browser);
     try { await fs.unlink(tmpFile); } catch { }
   }
 }
@@ -65,11 +124,11 @@ const RETRY_DELAY_MS = 1000;
 async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 9000, onAttempt = null) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let browser;
+    let page;
     try {
       console.log(`[${ts()}] [PDF] ${outputPath.split(/[/\\]/).pop()}: Intento ${attempt}/${maxAttempts}`);
-      browser = await lanzarBrowser();
-      const page = await browser.newPage();
-      await page.setUserAgent(UA);
+      browser = await pdfPool.acquire();
+      page = await conPagina(browser);
       await page.goto(url, { waitUntil: 'networkidle0', timeout });
       await page.pdf({
         path: outputPath,
@@ -89,7 +148,8 @@ async function fetchPdfWithRetry(url, outputPath, maxAttempts = 5, timeout = 900
         throw err;
       }
     } finally {
-      if (browser) await browser.close().catch(() => {});
+      if (page) await page.close().catch(() => {});
+      if (browser) pdfPool.release(browser);
     }
   }
 }

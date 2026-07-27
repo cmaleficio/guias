@@ -18,14 +18,13 @@ Sistema de integración entre ICG (ERP distribuidor farmacéutico) y el sistema 
 │  └──────────────┘   └──────────────────────────────┘   │
 │                                                         │
 │  SQLite (data/facturas.db) ← persistencia de estado     │
+│  Browser pool (2x Chromium) ← PDFs eficientes          │
 │  output/pdfs/ ← PDFs generados                         │
 └──────────────────────┬──────────────────────────────────┘
                        │ HTTP
                        ▼
-┌─────────────────────────────────────────────────────────┐
-│  API_FarmaPatria-ICG  (Puerto 3020)                    │
-│  Express 5 + MSSQL + SOAP → sicm.gob.ve               │
-└─────────────────────────────────────────────────────────┘
+  API ICG externa (192.168.0.14:3020)
+  Express 5 + MSSQL + SOAP → sicm.gob.ve
 ```
 
 ---
@@ -33,11 +32,16 @@ Sistema de integración entre ICG (ERP distribuidor farmacéutico) y el sistema 
 ## Instalación
 
 ```bash
-cd C:\Users\cmarffisis\code\fpatria
 npm install
 ```
 
 Requiere Node.js 18+ y Chrome instalado para generación de PDFs.
+
+### Dependencias del sistema
+
+- **better-sqlite3** — persistencia de estado SQLite
+- **puppeteer** — Chromium para generación de PDF
+- **pdf-lib** — combinación de PDFs
 
 ---
 
@@ -193,8 +197,9 @@ Cada 10 segundos:
 
 ### Reintentos
 
-- **Guías**: hasta 10 intentos. Errores "SICM del cliente no encontrado" son permanentes (no reintentan).
-- **PDFs**: hasta 10 intentos. Si el PDF falla 10 veces, queda como "PDF pendiente" con link a SICM.
+- **Guías**: hasta 10 intentos en auto-polling. En modo manual (job), 3 intentos con backoff exponencial (2s/4s/8s) usando `withRetry()`. Errores "SICM del cliente no encontrado" son permanentes (no reintentan).
+- **PDFs**: hasta 10 intentos en auto-polling. En modo combinado, `fetchPdfWithRetry()` con 5 intentos y 1s entre intentos. Los browsers Chromium se reutilizan via pool (máx 2 concurrentes).
+- **Delay entre guías**: 500ms default para no saturar SICM/API. Configurable via `--delay` en batch.
 - Los contadores se resetean al hacer clic en "Reintentar" o "Reintentar todos".
 
 ### Persistencia
@@ -237,12 +242,12 @@ Todo el estado se guarda en SQLite (`data/facturas.db`):
 
 | Archivo | Descripción |
 |---------|-------------|
-| `servicio-guias.mjs` | Servidor principal (todo el sistema) |
-| `pdf-utils.mjs` | Generación de PDFs con Puppeteer |
+| `servicio-guias.mjs` | Servidor principal (todo el sistema) — web UI en puerto 9001 |
+| `batch-guias.mjs` | CLI batch processor con retry y delay |
+| `pdf-utils.mjs` | Generación de PDFs con pool de browsers Chromium |
 | `data/facturas.db` | Base de datos SQLite (estado persistente) |
 | `output/pdfs/` | PDFs individuales generados |
 | `output/` | PDFs combinados |
-| `.env` | Configuración (credenciales ICG, token SICM) |
 
 ---
 

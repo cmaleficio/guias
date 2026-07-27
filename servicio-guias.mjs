@@ -1391,6 +1391,21 @@ async function apiPost(path) {
 
 const ts = () => new Date().toISOString().slice(11, 19);
 
+const withRetry = async (fn, { maxAttempts = 3, baseDelay = 2000, isRetryable = () => true } = {}) => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isRetryable(err)) throw err;
+      const delay = baseDelay * Math.pow(2, attempt - 1);
+      console.warn(`[${ts()}] Retry ${attempt}/${maxAttempts} in ${delay}ms — ${err.message}`);
+      await new Promise(r => setTimeout(r, delay));
+    }
+  }
+};
+
+const DELAY_BETWEEN_GUIAS_MS = 500;
+
 async function procesarJob(job) {
   const facturas = extraerPares(job.facturas);
   const total = facturas.length;
@@ -1417,15 +1432,22 @@ async function procesarJob(job) {
   };
 
   async function procesarUna() {
+    let primerIteracion = true;
     while (idx < total) {
+      if (!primerIteracion && DELAY_BETWEEN_GUIAS_MS > 0) {
+        await new Promise(r => setTimeout(r, DELAY_BETWEEN_GUIAS_MS));
+      }
+      primerIteracion = false;
+
       const { serie, numero } = facturas[idx++];
       const docRef = `${serie}-${numero}`;
       current++;
 
       try {
         console.log(`[${ts()}] [${job.id}] ${docRef}: Generando guía...`);
-        const genRes = await apiPost(
-          `/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`,
+        const genRes = await withRetry(() =>
+          apiPost(`/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`),
+          { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') || err.message?.includes('502') }
         );
 
         if (genRes.ok) {
@@ -1442,7 +1464,10 @@ async function procesarJob(job) {
           }
 
           console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía ID=${guiaId}...`);
-          const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
+          const aprRes = await withRetry(() =>
+            apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+            { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+          );
           if (aprRes.ok) {
             stats.aprobadas++;
             stats.links.push({ link, serie, numero, guiaId });
@@ -1489,7 +1514,10 @@ async function procesarJob(job) {
           }
 
           console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía existente ID=${guiaId}...`);
-          const aprRes = await apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`);
+          const aprRes = await withRetry(() =>
+            apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+            { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+          );
           if (aprRes.ok) {
             stats.aprobadas++;
             stats.links.push({ link, serie, numero, guiaId });
