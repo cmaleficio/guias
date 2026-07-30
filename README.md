@@ -146,6 +146,19 @@ En la parte superior del dashboard:
 | ↻ Guía | Si estatus es `error_guia` | Resetea intentos y reintenta |
 | ↻ PDF | Si guía OK pero PDF falló (10/10) | Resetea intentos PDF y reintenta |
 
+### Panel de configuración (⚙)
+
+Junto al botón de Pausar/Activar hay un icono de engranaje que abre el panel de configuración:
+
+| Campo | Default | Rango | Descripción |
+|-------|---------|-------|-------------|
+| **Guías simultáneas** | 3 | 1-10 | Cuántas guías SICM se generan/aprueban en paralelo |
+| **PDFs simultáneos** | 2 | 1-6 | Cuántos PDFs se generan al mismo tiempo |
+| **Intervalo de polling (ms)** | 10000 | 2000-60000 | Cada cuántos ms el dashboard revisa nuevas facturas |
+| **Retardo entre guías (ms)** | 500 | 0-5000 | Pausa entre cada guía para no saturar SICM/API |
+
+Los cambios se persisten en SQLite y se cargan automáticamente al iniciar el servidor. El intervalo de polling se reinicia en caliente.
+
 ### Acciones en lote (botones inferiores)
 
 | Botón | Acción |
@@ -217,6 +230,8 @@ Todo el estado se guarda en SQLite (`data/facturas.db`):
 |--------|------|-------------|
 | `GET` | `/` | Página de Generación Rápida |
 | `GET` | `/dashboard` | Dashboard automático |
+| `GET` | `/api/dashboard/config` | Configuración actual del sistema |
+| `POST` | `/api/dashboard/config` | Actualizar configuración `{ max_concurrent_guias, max_concurrent_pdfs, poll_interval_ms, delay_between_guias_ms }` |
 | `GET` | `/api/dashboard/facturas?estado=&q=` | JSON con facturas filtradas |
 | `GET` | `/api/dashboard/stats` | JSON con estadísticas |
 | `GET` | `/api/dashboard/polling` | Estado del polling + métricas colas |

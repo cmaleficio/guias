@@ -38,10 +38,21 @@ No linter, formatter, typechecker, or CI configured.
 - **Retry**: `batch-guias.mjs` and `servicio-guias.mjs` have `withRetry()` with backoff exponencial (3 intentos, 2s/4s/8s) for transient API errors.
 - **Delay between guides**: 500ms default delay in both services to avoid saturating SICM/API.
 - **Chrome HTTPS flag**: `lanzarBrowser()` en `pdf-utils.mjs` requiere `--disable-features=...` porque Chrome bloquea `http://sicm.gob.ve` con `ERR_BLOCKED_BY_CLIENT`.
-- **SQLite** (`data/facturas.db`): better-sqlite3 para persistencia de estado en dashboard automático. Schema: tabla `facturas` con `key` (ZAVF-NNNNNN) como PK, tabla `config` con `polling_enabled`.
+- **SQLite** (`data/facturas.db`): better-sqlite3 para persistencia de estado en dashboard automático. Schema: tabla `facturas` con `key` (ZAVF-NNNNNN) como PK, tabla `config` con `polling_enabled` y settings clave-valor.
 - **Polling toggle**: persistido en SQLite (`config.polling_enabled`). Al pausar, el merge de facturas sigue corriendo pero no se despachan guías/PDFs nuevas.
 - **Startup reconciliation**: `reconciliarPdfs()` al iniciar verifica que todo `pdf_listo=1` tenga archivo en disco. Si falta, resetea a `pdf_listo=0` para regeneración vía polling.
 - **Combinar no destruye PDFs**: `combinarPdfs()` en `pdf-utils.mjs` no borra los PDFs fuente.
+- **Config panel**: dashboard UI has a gear icon that opens a config panel. Settings (`max_concurrent_guias`, `max_concurrent_pdfs`, `poll_interval_ms`, `delay_between_guias_ms`) are persisted in SQLite `config` table and loaded at startup via `cargarConfiguracion()`.
+- **Dedup queues**: `guiasEnCola` / `pdfsEnCola` Sets prevent the same key from being enqueued twice. `proseguirSiguienteGuia()` / `proseguirSiguientePdf()` skip duplicates when draining queues.
+- **PDF existence check**: `procesarPdf()` checks `fs.existsSync(pdfPath)` before re-downloading. If PDF exists, marks `pdf_listo=1` immediately.
+- **Runtime reconfig**: `MAX_CONCURRENT_GUIAS`, `MAX_CONCURRENT_PDFS`, `DELAY_BETWEEN_GUIAS_MS`, `POLL_INTERVAL` are `let` variables, modifiable at runtime via `POST /api/dashboard/config` without server restart.
+
+## API endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/dashboard/config` | Current runtime config values |
+| `POST` | `/api/dashboard/config` | Update config `{ max_concurrent_guias, max_concurrent_pdfs, poll_interval_ms, delay_between_guias_ms }` |
 
 ## Rules
 

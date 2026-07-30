@@ -15,8 +15,9 @@ const OUTPUT_DIR = path.join(__dirname, 'output');
 const jobs = new Map();
 let jobCounter = 0;
 
-const MAX_CONCURRENT_GUIAS = 3;
-const MAX_CONCURRENT_PDFS = 2;
+let MAX_CONCURRENT_GUIAS = 3;
+let MAX_CONCURRENT_PDFS = 2;
+let DELAY_BETWEEN_GUIAS_MS = 500;
 
 // ─── Log Buffer ──────────────────────────────────────────
 const LOG_BUFFER_MAX = 500;
@@ -186,6 +187,26 @@ const dbSetPollingEnabled = (enabled) => {
   db.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('polling_enabled', ?)").run(enabled ? 'true' : 'false');
 };
 
+function dbGetConfig(key, defaultVal) {
+  const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key);
+  if (!row) return defaultVal;
+  try { return JSON.parse(row.value); } catch { return row.value; }
+}
+
+function dbSetConfig(key, value) {
+  db.prepare('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)').run(key, JSON.stringify(value));
+}
+
+function cargarConfiguracion() {
+  MAX_CONCURRENT_GUIAS = Number(dbGetConfig('max_concurrent_guias', 3));
+  MAX_CONCURRENT_PDFS = Number(dbGetConfig('max_concurrent_pdfs', 2));
+  DELAY_BETWEEN_GUIAS_MS = Number(dbGetConfig('delay_between_guias_ms', 500));
+  if (!process.env.POLL_INTERVAL) {
+    POLL_INTERVAL = Number(dbGetConfig('poll_interval_ms', 10000));
+  }
+  console.log(`[config] Cargada: guias=${MAX_CONCURRENT_GUIAS} pdfs=${MAX_CONCURRENT_PDFS} delay=${DELAY_BETWEEN_GUIAS_MS}ms poll=${POLL_INTERVAL}ms`);
+}
+
 const reconciliarPdfs = () => {
   const rows = db.prepare("SELECT key, pdf_path FROM facturas WHERE pdf_listo = 1 AND pdf_path IS NOT NULL").all();
   let corregidos = 0;
@@ -199,33 +220,76 @@ const reconciliarPdfs = () => {
 };
 
 // ─── Polling ──────────────────────────────────────────────
-const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL) || 10000;
+let POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL) || 10000;
+let pollTimer = null;
 let activeGuias = 0;
 let activePdfs = 0;
 const guiaQueue = [];
 const pdfQueue = [];
+const guiasEnCola = new Set();
+const pdfsEnCola = new Set();
 
 function programarProcesamientoGuia(entry) {
+  if (guiasEnCola.has(entry.key)) return;
+  guiasEnCola.add(entry.key);
   if (activeGuias < MAX_CONCURRENT_GUIAS) {
     activeGuias++;
     procesarGuia(entry).finally(() => {
       activeGuias--;
-      if (guiaQueue.length > 0) programarProcesamientoGuia(guiaQueue.shift());
+      guiasEnCola.delete(entry.key);
+      if (guiaQueue.length > 0) {
+        proseguirSiguienteGuia();
+      }
     });
   } else {
     guiaQueue.push(entry);
   }
 }
 
+function proseguirSiguienteGuia() {
+  while (guiaQueue.length > 0) {
+    const next = guiaQueue.shift();
+    guiasEnCola.delete(next.key);
+    guiasEnCola.add(next.key);
+    activeGuias++;
+    procesarGuia(next).finally(() => {
+      activeGuias--;
+      guiasEnCola.delete(next.key);
+      proseguirSiguienteGuia();
+    });
+    return;
+  }
+}
+
 function programarProcesamientoPdf(entry) {
+  if (pdfsEnCola.has(entry.key)) return;
+  pdfsEnCola.add(entry.key);
   if (activePdfs < MAX_CONCURRENT_PDFS) {
     activePdfs++;
     procesarPdf(entry).finally(() => {
       activePdfs--;
-      if (pdfQueue.length > 0) programarProcesamientoPdf(pdfQueue.shift());
+      pdfsEnCola.delete(entry.key);
+      if (pdfQueue.length > 0) {
+        proseguirSiguientePdf();
+      }
     });
   } else {
     pdfQueue.push(entry);
+  }
+}
+
+function proseguirSiguientePdf() {
+  while (pdfQueue.length > 0) {
+    const next = pdfQueue.shift();
+    pdfsEnCola.delete(next.key);
+    pdfsEnCola.add(next.key);
+    activePdfs++;
+    procesarPdf(next).finally(() => {
+      activePdfs--;
+      pdfsEnCola.delete(next.key);
+      proseguirSiguientePdf();
+    });
+    return;
   }
 }
 
@@ -304,7 +368,7 @@ async function procesarGuia(entry) {
 async function procesarPdf(entry) {
   const key = entry.key;
   if (!entry.link_sicm) return;
-  const intentoActual = entry.intentos_pdf + 1;
+  const intentoActual = entry.intentos_pdf;
   const maxIntentos = entry.max_intentos_pdf || 10;
 
   console.log(`[${ts()}] [auto-pdf] ${key}: Intento ${intentoActual}/${maxIntentos}`);
@@ -312,6 +376,12 @@ async function procesarPdf(entry) {
   const pdfDir = path.join(OUTPUT_DIR, 'pdfs');
   fs.mkdirSync(pdfDir, { recursive: true });
   const pdfPath = path.join(pdfDir, `${key}.pdf`);
+
+  if (fs.existsSync(pdfPath)) {
+    db.prepare('UPDATE facturas SET pdf_path = ?, pdf_listo = 1, intentos_pdf = 0, ultimo_error_pdf = NULL, actualizada = ? WHERE key = ?').run(pdfPath, new Date().toISOString(), key);
+    console.log(`[${ts()}] [auto-pdf] ${key}: PDF ya existe en disco — marcado como listo`);
+    return;
+  }
 
   try {
     const { sicmHtmlToPdf } = await import('./pdf-utils.mjs');
@@ -378,6 +448,7 @@ async function pollFacturas() {
 
     const pendientesGuia = pollingEnabled ? dbGetFacturasPendientesGuia() : [];
     for (const f of pendientesGuia) {
+      if (guiasEnCola.has(f.key)) continue;
       db.prepare('UPDATE facturas SET estatus_guia = ?, intentos_guia = intentos_guia + 1, actualizada = ? WHERE key = ?').run('generando', new Date().toISOString(), f.key);
       f.intentos_guia += 1;
       programarProcesamientoGuia(f);
@@ -385,6 +456,7 @@ async function pollFacturas() {
 
     const pendientesPdf = pollingEnabled ? dbGetFacturasPendientesPdf() : [];
     for (const f of pendientesPdf) {
+      if (pdfsEnCola.has(f.key)) continue;
       db.prepare('UPDATE facturas SET intentos_pdf = intentos_pdf + 1, actualizada = ? WHERE key = ?').run(new Date().toISOString(), f.key);
       f.intentos_pdf += 1;
       programarProcesamientoPdf(f);
@@ -395,8 +467,9 @@ async function pollFacturas() {
   }
 }
 
+cargarConfiguracion();
 reconciliarPdfs();
-setInterval(pollFacturas, POLL_INTERVAL);
+pollTimer = setInterval(pollFacturas, POLL_INTERVAL);
 pollFacturas();
 
 function servirHtml(res) {
@@ -881,6 +954,37 @@ function servirDashboard(res) {
     <span class="status" id="pollingStatus">Verificando...</span>
     <button class="btn-toggle" id="btnPolling" onclick="togglePolling()">...</button>
     <span class="queues" id="pollingQueues"></span>
+    <button class="btn btn-sm" id="btnConfig" onclick="toggleConfig()" title="Configuraci&oacute;n" style="margin-left:auto;font-size:1rem;padding:4px 10px">&#x2699;</button>
+  </div>
+  <div id="configPanel" style="display:none;margin-bottom:12px;padding:16px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
+    <div style="font-size:.82rem;font-weight:600;color:#334155;margin-bottom:12px">Configuraci&oacute;n del sistema</div>
+    <div class="config-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="field">
+        <label for="cfgGuias">Gu&iacute;as simult&aacute;neas</label>
+        <input type="number" id="cfgGuias" min="1" max="10" style="width:100%;padding:8px 10px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem">
+        <div class="hint">Cu&aacute;ntas gu&iacute;as SICM se generan/aprueban en paralelo (1-10)</div>
+      </div>
+      <div class="field">
+        <label for="cfgPdfs">PDFs simult&aacute;neos</label>
+        <input type="number" id="cfgPdfs" min="1" max="6" style="width:100%;padding:8px 10px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem">
+        <div class="hint">Cu&aacute;ntos PDFs se generan al mismo tiempo (1-6)</div>
+      </div>
+      <div class="field">
+        <label for="cfgPoll">Intervalo de polling (ms)</label>
+        <input type="number" id="cfgPoll" min="2000" max="60000" step="1000" style="width:100%;padding:8px 10px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem">
+        <div class="hint">Cada cu&aacute;ntos ms el dashboard revisa nuevas facturas (2000-60000)</div>
+      </div>
+      <div class="field">
+        <label for="cfgDelay">Retardo entre gu&iacute;as (ms)</label>
+        <input type="number" id="cfgDelay" min="0" max="5000" step="100" style="width:100%;padding:8px 10px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem">
+        <div class="hint">Pausa entre cada gu&iacute;a para no saturar SICM/API (0-5000)</div>
+      </div>
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px">
+      <button class="btn btn-primary" onclick="saveConfig()">Guardar</button>
+      <button class="btn" onclick="toggleConfig()">Cancelar</button>
+      <span id="configMsg" style="font-size:.78rem;color:#16a34a;margin-left:8px;display:none"></span>
+    </div>
   </div>
   <p class="sub" id="lastUpdate">Actualizando...</p>
 
@@ -1040,11 +1144,59 @@ async function togglePolling() {
   } catch {}
 }
 
+let configVisible = false;
+
+function toggleConfig() {
+  configVisible = !configVisible;
+  document.getElementById('configPanel').style.display = configVisible ? 'block' : 'none';
+  if (configVisible) fetchConfig();
+}
+
+async function fetchConfig() {
+  try {
+    const res = await fetch('/api/dashboard/config');
+    const data = await res.json();
+    document.getElementById('cfgGuias').value = data.max_concurrent_guias;
+    document.getElementById('cfgPdfs').value = data.max_concurrent_pdfs;
+    document.getElementById('cfgPoll').value = data.poll_interval_ms;
+    document.getElementById('cfgDelay').value = data.delay_between_guias_ms;
+  } catch {}
+}
+
+async function saveConfig() {
+  const payload = {
+    max_concurrent_guias: Math.max(1, Math.min(10, parseInt(document.getElementById('cfgGuias').value) || 3)),
+    max_concurrent_pdfs: Math.max(1, Math.min(6, parseInt(document.getElementById('cfgPdfs').value) || 2)),
+    poll_interval_ms: Math.max(2000, Math.min(60000, parseInt(document.getElementById('cfgPoll').value) || 10000)),
+    delay_between_guias_ms: Math.max(0, Math.min(5000, parseInt(document.getElementById('cfgDelay').value) || 500)),
+  };
+  try {
+    const res = await fetch('/api/dashboard/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      const msg = document.getElementById('configMsg');
+      msg.textContent = 'Configuraci\u00F3n guardada';
+      msg.style.display = 'inline';
+      setTimeout(() => { msg.style.display = 'none'; }, 3000);
+    }
+  } catch (e) {
+    const msg = document.getElementById('configMsg');
+    msg.textContent = 'Error: ' + e.message;
+    msg.style.color = '#dc2626';
+    msg.style.display = 'inline';
+    setTimeout(() => { msg.style.display = 'none'; msg.style.color = '#16a34a'; }, 3000);
+  }
+}
+
 let facturasCache = [];
 let selectedKeys = new Set();
 let sortField = null;
 let sortDir = 'asc';
-let pollTimer = null;
+let pollTimerJs = null;
 let currentPage = 1;
 let pageSize = 20;
 
@@ -1404,8 +1556,6 @@ const withRetry = async (fn, { maxAttempts = 3, baseDelay = 2000, isRetryable = 
   }
 };
 
-const DELAY_BETWEEN_GUIAS_MS = 500;
-
 async function procesarJob(job) {
   const facturas = extraerPares(job.facturas);
   const total = facturas.length;
@@ -1582,6 +1732,63 @@ const server = http.createServer((req, res) => {
     const stats = dbGetStats();
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify(stats));
+    return;
+  }
+
+  if (method === 'GET' && url.pathname === '/api/dashboard/config') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({
+      max_concurrent_guias: MAX_CONCURRENT_GUIAS,
+      max_concurrent_pdfs: MAX_CONCURRENT_PDFS,
+      poll_interval_ms: POLL_INTERVAL,
+      delay_between_guias_ms: DELAY_BETWEEN_GUIAS_MS,
+    }));
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/dashboard/config') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      try {
+        const data = JSON.parse(body);
+        if (data.max_concurrent_guias !== undefined) {
+          MAX_CONCURRENT_GUIAS = Math.max(1, Math.min(10, Number(data.max_concurrent_guias)));
+          dbSetConfig('max_concurrent_guias', MAX_CONCURRENT_GUIAS);
+        }
+        if (data.max_concurrent_pdfs !== undefined) {
+          MAX_CONCURRENT_PDFS = Math.max(1, Math.min(6, Number(data.max_concurrent_pdfs)));
+          dbSetConfig('max_concurrent_pdfs', MAX_CONCURRENT_PDFS);
+        }
+        if (data.delay_between_guias_ms !== undefined) {
+          DELAY_BETWEEN_GUIAS_MS = Math.max(0, Math.min(5000, Number(data.delay_between_guias_ms)));
+          dbSetConfig('delay_between_guias_ms', DELAY_BETWEEN_GUIAS_MS);
+        }
+        if (data.poll_interval_ms !== undefined && !process.env.POLL_INTERVAL) {
+          const newInterval = Math.max(2000, Math.min(60000, Number(data.poll_interval_ms)));
+          if (newInterval !== POLL_INTERVAL) {
+            POLL_INTERVAL = newInterval;
+            dbSetConfig('poll_interval_ms', POLL_INTERVAL);
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = setInterval(pollFacturas, POLL_INTERVAL);
+            }
+          }
+        }
+        console.log(`[config] Actualizada: guias=${MAX_CONCURRENT_GUIAS} pdfs=${MAX_CONCURRENT_PDFS} delay=${DELAY_BETWEEN_GUIAS_MS}ms poll=${POLL_INTERVAL}ms`);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.end(JSON.stringify({
+          ok: true,
+          max_concurrent_guias: MAX_CONCURRENT_GUIAS,
+          max_concurrent_pdfs: MAX_CONCURRENT_PDFS,
+          poll_interval_ms: POLL_INTERVAL,
+          delay_between_guias_ms: DELAY_BETWEEN_GUIAS_MS,
+        }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
     return;
   }
 

@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-07-29 — Inicio migración a Python (fpatria_v2)
+
+### Added
+- **Nuevo proyecto Python** (`fpatria_v2/`): migración del backend Node.js a Flask + Playwright + Vue 3.
+  - `backend/app/config.py` — settings vía dataclass + env vars
+  - `backend/app/models/factura.py` — Factura y ConfigRow dataclasses
+  - `backend/app/repositories/database.py` — conexión SQLite con `flask.g`
+  - `backend/app/repositories/facturas_db.py` — CRUD de facturas, stats, manejo de estados
+  - `backend/app/repositories/config_db.py` — CRUD de configuración (valores JSON)
+  - `backend/app/utils/retry.py` — reintento con backoff exponencial (async)
+  - `backend/app/utils/sse.py` — helper SSE
+  - `backend/app/services/guia_service.py` — llamadas externas a API ICG con httpx + retry
+  - `backend/tests/` — 25 tests (retry 5, facturas_db 14, config_db 6, guia_service pending)
+
+### Changed
+- **CHANGELOG movido a fpatria/**: el nuevo proyecto en `fpatria_v2/` tiene su propio progreso documentado.
+
+## 2026-07-29
+
+### Added
+- **Panel de configuración en dashboard** (`servicio-guias.mjs`): nuevo icono de engranaje ⚙ que abre un panel con campos para `max_concurrent_guias`, `max_concurrent_pdfs`, `poll_interval_ms`, `delay_between_guias_ms`. Persistido en SQLite (`config` table) y cargado al startup via `cargarConfiguracion()`.
+- **Deduplicación de colas**: nuevos Sets `guiasEnCola` y `pdfsEnCola` evitan que la misma factura se encole dos veces. `proseguirSiguienteGuia()` / `proseguirSiguientePdf()` reemplazan `shift()` directo y skipean duplicados.
+- **Verificación de PDF existente** (`servicio-guias.mjs`): `procesarPdf()` ahora chequea `fs.existsSync(pdfPath)` antes de descargar. Si el PDF ya existe, marca `pdf_listo=1` inmediatamente.
+- **Endpoints de configuración**: `GET /api/dashboard/config` (valores actuales) y `POST /api/dashboard/config` (actualizar uno o más settings). El intervalo de polling se reinicia en caliente sin reiniciar el servidor.
+
+### Changed
+- **Variables mutables**: `MAX_CONCURRENT_GUIAS`, `MAX_CONCURRENT_PDFS`, `DELAY_BETWEEN_GUIAS_MS` y `POLL_INTERVAL` cambiaron de `const` a `let` para permitir reconfiguración en caliente.
+- **Manejo de colas**: las colas de guías y PDFs ahora se drenan via `proseguirSiguiente*()` que skipea keys ya en proceso, garantizando que no se procese la misma factura dos veces simultáneamente.
+
 ## 2026-07-27
 
 ### Removed
