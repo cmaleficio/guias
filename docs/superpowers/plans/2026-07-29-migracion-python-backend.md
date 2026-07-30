@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Migrar el monolito Node.js (`servicio-guias.mjs`, `batch-guias.mjs`, `pdf-utils.mjs`) a un backend Python modular con Flask + Playwright + SQLite + pytest.
+**Goal:** Migrar el monolito Node.js (`servicio-guias.mjs`, `batch-guias.mjs`, `pdf-utils.mjs`) a un backend Python modular en `fpatria_v2/` (directorio hermano de `fpatria/`) con Flask + Playwright + SQLite + pytest.
 
 **Architecture:** REST API Flask con 3 capas (routes → services → repositories). Playwright pool reutilizable para PDFs. Background thread para auto-polling. SSE para progreso en vivo. CLI batch como módulo independiente.
 
@@ -13,7 +13,8 @@
 - Python 3.11+ (no usar 3.12+ features como `override`)
 - No usar ORM — sqlite3 raw con `sqlite3.Row` factory
 - Playwright solo para PDF generation (no scraping)
-- Misma DB SQLite que el sistema Node.js actual (`data/facturas.db`)
+- Proyecto nuevo en `C:\Users\cmarffisis\code\fpatria_v2\` (directorio hermano del original `fpatria/`)
+- Misma DB SQLite que el sistema Node.js actual — default apunta a `../fpatria/data/facturas.db`
 - WAL mode en SQLite para convivencia con Node.js
 - Flask app factory pattern (`create_app()`)
 - pytest-flask para tests de rutas
@@ -23,9 +24,17 @@
 
 ---
 
+## Project Root
+
+Todo el desarrollo ocurre en `C:\Users\cmarffisis\code\fpatria_v2\` (directorio hermano de `fpatria/`).
+Las rutas en el plan son relativas a `fpatria_v2/`.
+
+La DB apunta por defecto a `../fpatria/data/facturas.db` (el proyecto Node.js original).
+Output de PDFs va a `fpatria_v2/output/` por defecto (configurable vía env var en el futuro).
+
 ## File Map
 
-### Crear:
+### Crear (en fpatria_v2/):
 
 ```
 backend/
@@ -69,6 +78,10 @@ backend/
 pyproject.toml
 requirements.txt
 .env.example
+.gitignore
+AGENTS.md            ← Task 13
+CHANGELOG.md         ← Task 13
+README.md            ← Task 13
 ```
 
 ---
@@ -120,14 +133,13 @@ pytest-flask==1.3.0
 
 `.env.example`:
 ```
-DB_PATH=data/facturas.db
+# DB_PATH=../fpatria/data/facturas.db    (default: apunta al proyecto Node.js original)
 API_URL=http://192.168.0.14:3020
 POLL_INTERVAL=10000
 MAX_CONCURRENT_GUIAS=3
 MAX_CONCURRENT_PDFS=2
 DELAY_BETWEEN_GUIAS_MS=500
 BROWSER_POOL_SIZE=2
-OUTPUT_DIR=output
 FLASK_PORT=5000
 FLASK_DEBUG=1
 ```
@@ -183,14 +195,15 @@ from pathlib import Path
 
 class Settings:
     PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent.parent
-    DB_PATH: str = os.getenv("DB_PATH", str(PROJECT_ROOT / "data" / "facturas.db"))
+    # Default DB apunta al proyecto Node.js original (hermano en ../fpatria/)
+    _default_db = str(PROJECT_ROOT.parent / "fpatria" / "data" / "facturas.db")
+    DB_PATH: str = os.getenv("DB_PATH", _default_db)
     API_URL: str = os.getenv("API_URL", "http://192.168.0.14:3020")
     POLL_INTERVAL: int = int(os.getenv("POLL_INTERVAL", "10000"))
     MAX_CONCURRENT_GUIAS: int = int(os.getenv("MAX_CONCURRENT_GUIAS", "3"))
     MAX_CONCURRENT_PDFS: int = int(os.getenv("MAX_CONCURRENT_PDFS", "2"))
     DELAY_BETWEEN_GUIAS_MS: int = int(os.getenv("DELAY_BETWEEN_GUIAS_MS", "500"))
     BROWSER_POOL_SIZE: int = int(os.getenv("BROWSER_POOL_SIZE", "2"))
-    OUTPUT_DIR: str = os.getenv("OUTPUT_DIR", str(PROJECT_ROOT / "output"))
 
 
 settings = Settings()
@@ -1788,7 +1801,7 @@ async def _procesar_pdf_async(key: str, link_sicm: Optional[str]):
         _pdfs_en_cola.discard(key)
         return
     try:
-        pdf_dir = os.path.join(settings.OUTPUT_DIR, "pdfs")
+        pdf_dir = os.path.join(os.getcwd(), "output", "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         pdf_path = os.path.join(pdf_dir, f"{key}.pdf")
 
@@ -2172,7 +2185,7 @@ def combinar():
     if missing:
         return jsonify({"error": "PDFs faltantes", "missing": missing}), 400
 
-    output_dir = os.path.join(settings.OUTPUT_DIR)
+    output_dir = os.path.join(os.getcwd(), "output")
     os.makedirs(output_dir, exist_ok=True)
     timestamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = os.path.join(output_dir, f"guias-combinadas-{timestamp}.pdf")
@@ -2879,17 +2892,255 @@ git commit -m "chore: finalize backend implementation, install Playwright browse
 
 ---
 
+### Task 13: Create project documentation (AGENTS.md, CHANGELOG.md, README.md)
+
+**Files:**
+- Create: `AGENTS.md`
+- Create: `CHANGELOG.md`
+- Create: `README.md`
+
+- [ ] **Step 1: Create AGENTS.md**
+
+`AGENTS.md` (in `fpatria_v2/` root):
+```markdown
+# fpatria_v2 — agent instructions
+
+## What this is
+
+Python rewrite of the Farma Patria SICM guide generation system. Replaces the legacy Node.js monolith (`servicio-guias.mjs`) with a modular Flask + Vue 3 architecture.
+
+## Codebase
+
+| Directory | Purpose |
+|-----------|---------|
+| `backend/app/` | Flask REST API (routes, services, repositories, models) |
+| `backend/cli/` | CLI batch processor (`python -m backend.cli.batch ...`) |
+| `backend/tests/` | pytest test suite |
+| `frontend/` | Vue 3 SPA (Fase 2 — not yet implemented) |
+
+### Dependencies
+
+- Python 3.11+ (see `requirements.txt`)
+- Flask 3.x — HTTP server
+- Playwright — Chrome headless for PDF generation
+- pypdf — PDF merging
+- pytest + pytest-flask — testing
+
+## Commands
+
+| Command | Purpose |
+|---------|---------|
+| `python backend/app/main.py` | Start Flask server on port 5000 |
+| `python -m backend.cli.batch ZAVF-001` | CLI batch processor |
+| `python -m pytest backend/tests/ -v` | Run test suite |
+
+## Key quirks
+
+- **DB** apunta por defecto a `../fpatria/data/facturas.db` (proyecto Node.js original). Sobrescribir con `DB_PATH` env var.
+- **API externa** en `http://192.168.0.14:3020` — si está caída, falla la generación de guías.
+- **Playwright pool**: 2 browsers Chromium persistentes reutilizados vía `BrowserPool`.
+- **Retry**: `with_retry()` con backoff exponencial (3 intentos, 2s/4s/8s) en llamadas API.
+- **SSE**: Server-Sent Events para progreso en vivo en jobs manuales y dashboard.
+- **WAL mode** en SQLite para convivencia con el servidor Node.js durante la migración.
+
+## Rules
+
+- **Consola: timeout máximo de 120s por ejecución.** Comandos node/server usan timeout de 120s.
+```
+
+- [ ] **Step 2: Create CHANGELOG.md**
+
+`CHANGELOG.md` (in `fpatria_v2/` root):
+```markdown
+# Changelog — fpatria_v2
+
+## 2026-07-29 — Fase 1: Backend Python
+
+### Added
+- **Backend Python completo**: Flask REST API con 3 capas (routes → services → repositories).
+- **SQLite repositories**: `facturas_db.py` y `config_db.py` — mismo schema que el proyecto Node.js original, WAL mode para convivencia.
+- **Guía Service** (`services/guia_service.py`): llamadas a API externa con retry exponencial (3 intentos, 2s/4s/8s).
+- **PDF Service** (`services/pdf_service.py`): `BrowserPool` con 2 browsers Playwright persistentes, `combinar_pdfs()` con pypdf.
+- **Polling Service** (`services/polling_service.py`): background thread con auto-polling, colas con dedup, `EventBus` para SSE.
+- **CLI batch** (`cli/batch.py`): procesador de terminal con flags `--concurrency`, `--generate-only`, `--combine-pdf`, `--delay`, `--file`.
+- **SSE endpoints**: progreso en vivo para jobs manuales y dashboard.
+- **Tests**: pytest con 7 archivos de test, DB en memoria, mocks para API externa y Playwright.
+
+### Architecture
+
+```
+fpatria_v2/
+├── backend/
+│   ├── app/
+│   │   ├── __init__.py          # Flask app factory + startup reconciliation
+│   │   ├── main.py              # Entry point
+│   │   ├── config.py            # Settings (env vars)
+│   │   ├── models/              # Dataclasses (Factura, ConfigRow)
+│   │   ├── repositories/        # SQLite access (database, facturas_db, config_db)
+│   │   ├── services/            # Business logic (guia, pdf, polling)
+│   │   ├── routes/              # API endpoints (rapida, dashboard, config_routes)
+│   │   └── utils/               # Helpers (retry, sse)
+│   ├── cli/batch.py             # CLI batch processor
+│   └── tests/                   # pytest test suite
+├── frontend/                    # Vue 3 SPA (Fase 2 — planned)
+├── requirements.txt
+├── pyproject.toml
+├── AGENTS.md
+└── CHANGELOG.md
+```
+
+### Notes
+- La DB apunta por defecto a `../fpatria/data/facturas.db` (proyecto original). Configurable via `DB_PATH`.
+- Output de PDFs va a `output/` dentro de `fpatria_v2/` por defecto.
+- El servidor Node.js original sigue funcionando durante la migración.
+```
+
+- [ ] **Step 3: Create README.md**
+
+`README.md` (in `fpatria_v2/` root):
+```markdown
+# Farma Patria v2 — Generación de Guías SICM (Python)
+
+Migración del monolito Node.js a arquitectura Python modular.
+
+**Stack:** Python 3.11+ / Flask / Playwright / Vue 3 (Fase 2) / pytest / SQLite
+
+## Estado del proyecto
+
+| Fase | Estado |
+|------|--------|
+| **Fase 1** — Backend Python (Flask API + servicios + CLI) | ✅ Completo |
+| **Fase 2** — Frontend Vue 3 (SPA) | ⏳ Pendiente |
+| **Fase 3** — Descomisionar Node.js | ⏳ Pendiente |
+
+## Requisitos
+
+- Python 3.11+
+- Playwright Chromium: `playwright install chromium`
+
+## Instalación
+
+```bash
+cd fpatria_v2
+python -m venv .venv
+.venv\Scripts\activate    # Windows
+pip install -r requirements.txt
+playwright install chromium
+```
+
+## Iniciar el servidor
+
+```bash
+python backend/app/main.py
+```
+
+Servidor en **http://localhost:5000/**
+
+Variables de entorno (`.env`):
+
+| Variable | Default | Descripción |
+|----------|---------|-------------|
+| `DB_PATH` | `../fpatria/data/facturas.db` | Ruta a la DB SQLite |
+| `API_URL` | `http://192.168.0.14:3020` | API ICG externa |
+| `POLL_INTERVAL` | `10000` | Intervalo de polling (ms) |
+| `MAX_CONCURRENT_GUIAS` | `3` | Guías en paralelo |
+| `MAX_CONCURRENT_PDFS` | `2` | PDFs en paralelo |
+| `DELAY_BETWEEN_GUIAS_MS` | `500` | Delay entre guías |
+| `BROWSER_POOL_SIZE` | `2` | Tamaño del pool de Chrome |
+| `FLASK_PORT` | `5000` | Puerto del servidor |
+
+## CLI Batch
+
+```bash
+python -m backend.cli.batch ZAVF-217001 ZAVF-217002
+echo "ZAVF-217003" | python -m backend.cli.batch
+python -m backend.cli.batch --file lista.txt --concurrency 5 --combine-pdf
+```
+
+## Tests
+
+```bash
+python -m pytest backend/tests/ -v
+```
+
+## Endpoints API
+
+| Método | Ruta | Descripción |
+|--------|------|-------------|
+| `POST` | `/api/rapida/job` | Crear job de generación manual |
+| `GET` | `/api/rapida/job/<id>/events` | SSE — progreso del job |
+| `GET` | `/api/dashboard/facturas` | Listar facturas filtradas |
+| `GET` | `/api/dashboard/stats` | Estadísticas |
+| `GET` | `/api/dashboard/polling` | Estado del polling |
+| `POST` | `/api/dashboard/polling` | Toggle polling |
+| `POST` | `/api/dashboard/reintentar` | Resetear error |
+| `POST` | `/api/dashboard/reintentar-todos` | Resetear todos los errores |
+| `POST` | `/api/dashboard/generar-manual` | Insertar facturas |
+| `GET` | `/api/dashboard/pdf/<key>.pdf` | Descargar PDF |
+| `POST` | `/api/dashboard/combinar` | Combinar PDFs |
+| `GET` | `/api/config` | Config actual |
+| `POST` | `/api/config` | Actualizar config |
+| `GET` | `/api/status` | Health check |
+
+## Arquitectura
+
+```
+┌────────────┐     ┌──────────────────────────────────────┐
+│ Vue 3 SPA  │────▶│  Flask REST API + SSE                │
+│ (Fase 2)   │◀────│                                      │
+│            │     │  /api/rapidas/*    (Gen. rápida)     │
+└────────────┘     │  /api/dashboard/*  (Dashboard)       │
+                   │  /api/config/*     (Config panel)    │
+                   └──────┬───────────────────────────────┘
+                          │
+                   ┌──────▼───────────────────────────────┐
+                   │  Services Layer                      │
+                   │  guia_service ┆ pdf_service ┆ poll   │
+                   └──────┬───────────────────────────────┘
+                          │
+                   ┌──────▼───────────────┐
+                   │  SQLite (facturas.db) │
+                   └──────────────────────┘
+```
+
+## Licencia
+
+Uso interno — ICG / Farma Patria.
+```
+
+- [ ] **Step 4: Create `.gitignore`**
+
+`.gitignore`:
+```
+.venv/
+__pycache__/
+*.pyc
+.env
+output/
+node_modules/
+```
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add AGENTS.md CHANGELOG.md README.md .gitignore
+git commit -m "docs: add project documentation for fpatria_v2"
+```
+
+---
+
 ## Self-Review
 
 **1. Spec coverage:** Does this plan cover every requirement from the design doc?
 - Backend Python completo con Flask ✓ (Tasks 1-12)
 - 3 capas: routes/services/repositories ✓ (Tasks 3-8)
-- SQLite misma DB ✓ (Task 1 - facturas_db, config_db)
+- SQLite misma DB (apunta a proyecto original) ✓ (Task 1 - config.py)
 - Playwright pool ✓ (Task 6 - BrowserPool)
 - SSE para progreso ✓ (Task 2 - SSE utils, Task 8 - route SSE endpoints)
 - CLI batch migrado ✓ (Task 10)
 - Tests con pytest ✓ (Tasks 2-10, each has test file)
 - Reconciliación PDF al startup ✓ (Task 11)
+- Documentación del proyecto (AGENTS.md, CHANGELOG.md, README.md) ✓ (Task 13)
 
 **2. Placeholder scan:** No TBD, no TODOs, no "similar to" — every step has complete code.
 
