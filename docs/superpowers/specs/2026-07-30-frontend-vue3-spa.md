@@ -2,10 +2,11 @@
 
 **Fecha:** 2026-07-30
 **Stack:** Vue 3 + Vite + vue-router (history mode) + vanilla CSS
+**Ubicación:** Todo dentro de `fpatria_v2/` — el frontend vive en `fpatria_v2/frontend/`, el backend sirve el build desde `fpatria_v2/backend/app/static/`
 **Proxy:** Vite dev server `/api/*` → `http://localhost:5000`
-**Producción:** Flask sirve build desde `backend/app/static/`
+**Producción:** Flask sirve build desde `fpatria_v2/backend/app/static/`
 
-## Estructura de archivos
+## Estructura de archivos (dentro de `fpatria_v2/`)
 
 ```
 frontend/
@@ -132,16 +133,17 @@ frontend/
 
 **Desarrollo:**
 ```bash
-cd frontend
+cd fpatria_v2/frontend
 npm install
 npm run dev   # :5173 con proxy /api/* → localhost:5000
 ```
 
 **Producción:**
 ```bash
+cd fpatria_v2/frontend
 npm run build   # → frontend/dist/
 ```
-Archivos copiados a `backend/app/static/`. Flask sirve con ruta catch-all para history mode:
+Archivos copiados a `fpatria_v2/backend/app/static/`. Flask sirve con ruta catch-all para history mode:
 
 ```python
 from flask import send_from_directory
