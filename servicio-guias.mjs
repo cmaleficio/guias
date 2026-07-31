@@ -1618,6 +1618,136 @@ const withRetry = async (fn, { maxAttempts = 3, baseDelay = 2000, isRetryable = 
   }
 };
 
+const obtenerEsperadoManual = (mapaClientes, serie, numero) => {
+  return mapaClientes.get(`${serie}-${numero}`) || null;
+};
+
+async function procesarFacturaManual(job, stats, docRef, serie, numero, esperado) {
+  try {
+    console.log(`[${ts()}] [${job.id}] ${docRef}: Generando guía...`);
+    const genRes = await withRetry(() =>
+      apiPost(`/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`),
+      { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') || err.message?.includes('502') }
+    );
+
+    if (genRes.ok) {
+      const guiaId = genRes.data.guia;
+      const link = genRes.data.link;
+      stats.generadas++;
+      console.log(`[${ts()}] [${job.id}] ${docRef}: Guía creada ID=${guiaId}`);
+
+      if (job.generateOnly) {
+        stats.links.push({ link, serie, numero, guiaId });
+        job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
+        emitir();
+        return;
+      }
+
+      const verificacion = await verificarGuiaSiAplica(link, esperado?.rif, esperado?.nombre);
+      if (verificacion && verificacion.resultado === 'mismatch') {
+        stats.errores++;
+        const errMsg = `[VERIFICACIÓN] ${verificacion.motivo}`;
+        await anularGuiaBestEffort(guiaId);
+        job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
+        emitir();
+        return;
+      }
+
+      console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía ID=${guiaId}...`);
+      const aprRes = await withRetry(() =>
+        apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+        { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+      );
+      if (aprRes.ok) {
+        stats.aprobadas++;
+        stats.links.push({ link, serie, numero, guiaId });
+        job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
+        console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
+      } else {
+        stats.errores++;
+        const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
+        job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
+      }
+      emitir();
+      return;
+    }
+
+    if (genRes.status === 400 && genRes.data.msg === 'Guia ya existe') {
+      const guiaExistente = genRes.data.guia?.guiaObtenida;
+      if (!guiaExistente) {
+        stats.errores++;
+        job.enviar({ type: 'progress', status: 'error', docRef, error: 'Guia ya existe (sin datos)' });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — Guia ya existe (sin datos)`);
+        emitir();
+        return;
+      }
+
+      const guiaId = guiaExistente.NUMGUIASICM;
+      const link = guiaExistente.RESPUESTASICM || `http://sicm.gob.ve/g_4cguia.php?id_guia=${guiaId}`;
+      stats.yaExistian++;
+      console.log(`[${ts()}] [${job.id}] ${docRef}: Ya existe ID=${guiaId} estado=${guiaExistente.ESTATUS}`);
+
+      if (guiaExistente.ESTATUS === 'Aprobada') {
+        stats.aprobadas++;
+        stats.links.push({ link, serie, numero, guiaId });
+        job.enviar({ type: 'progress', status: 'existe-aprobada', docRef, guiaId });
+        emitir();
+        return;
+      }
+
+      if (job.generateOnly) {
+        stats.links.push({ link, serie, numero, guiaId });
+        job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
+        emitir();
+        return;
+      }
+
+      const verificacion = await verificarGuiaSiAplica(link, esperado?.rif, esperado?.nombre);
+      if (verificacion && verificacion.resultado === 'mismatch') {
+        stats.errores++;
+        const errMsg = `[VERIFICACIÓN] ${verificacion.motivo}`;
+        await anularGuiaBestEffort(guiaId);
+        job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
+        emitir();
+        return;
+      }
+
+      console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía existente ID=${guiaId}...`);
+      const aprRes = await withRetry(() =>
+        apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
+        { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
+      );
+      if (aprRes.ok) {
+        stats.aprobadas++;
+        stats.links.push({ link, serie, numero, guiaId });
+        job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
+        console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
+      } else {
+        stats.errores++;
+        const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
+        job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
+      }
+      emitir();
+      return;
+    }
+
+    stats.errores++;
+    const errMsg = genRes.data?.msg || genRes.data?.error || `HTTP ${genRes.status}`;
+    job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
+    console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
+    emitir();
+  } catch (e) {
+    stats.errores++;
+    job.enviar({ type: 'progress', status: 'error', docRef, error: e.message });
+    console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${e.message}`);
+    emitir();
+  }
+}
+
 async function procesarJob(job) {
   const facturas = extraerPares(job.facturas);
   const total = facturas.length;
@@ -1626,7 +1756,7 @@ async function procesarJob(job) {
     return;
   }
 
-  console.log(`[${ts()}] [${job.id}] Iniciando ${total} facturas (concurrencia: ${job.concurrency})`);
+  console.log(`[${ts()}] [${job.id}] Iniciando ${total} facturas (concurrencia: ${job.concurrency}, serializada por lock)`);
   const stats = { total, generadas: 0, yaExistian: 0, aprobadas: 0, errores: 0, links: [] };
   let current = 0;
   let idx = 0;
@@ -1643,6 +1773,22 @@ async function procesarJob(job) {
     });
   };
 
+  let mapaClientes = new Map();
+  if (VERIFICAR_GUIA_EN_SICM) {
+    try {
+      const fr = await fetch(`${API_URL}/api/facturas/obtenerFacturasVentas?limit=2000`, { signal: AbortSignal.timeout(30000) });
+      if (fr.ok) {
+        const fd = await fr.json();
+        for (const f of (fd.facturas || [])) {
+          mapaClientes.set(`${f.numSerie}-${f.numFactura}`, { rif: f.cliente?.rifCliente || '', nombre: f.cliente?.razonSocial || '' });
+        }
+        console.log(`[${ts()}] [${job.id}] Mapa de clientes: ${mapaClientes.size} facturas`);
+      }
+    } catch (err) {
+      console.warn(`[${ts()}] [${job.id}] Mapa de clientes no disponible: ${err.message} — verificación omitida (fail-open)`);
+    }
+  }
+
   async function procesarUna() {
     let primerIteracion = true;
     while (idx < total) {
@@ -1655,107 +1801,9 @@ async function procesarJob(job) {
       const docRef = `${serie}-${numero}`;
       current++;
 
-      try {
-        console.log(`[${ts()}] [${job.id}] ${docRef}: Generando guía...`);
-        const genRes = await withRetry(() =>
-          apiPost(`/api/guia/generar?serie=${encodeURIComponent(serie)}&numero=${encodeURIComponent(numero)}&tipoDoc=F`),
-          { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') || err.message?.includes('502') }
-        );
-
-        if (genRes.ok) {
-          const guiaId = genRes.data.guia;
-          const link = genRes.data.link;
-          stats.generadas++;
-          console.log(`[${ts()}] [${job.id}] ${docRef}: Guía creada ID=${guiaId}`);
-
-          if (job.generateOnly) {
-            stats.links.push({ link, serie, numero, guiaId });
-            job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
-            emitir();
-            continue;
-          }
-
-          console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía ID=${guiaId}...`);
-          const aprRes = await withRetry(() =>
-            apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
-            { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
-          );
-          if (aprRes.ok) {
-            stats.aprobadas++;
-            stats.links.push({ link, serie, numero, guiaId });
-            job.enviar({ type: 'progress', status: 'ok', docRef, guiaId });
-            console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
-          } else {
-            stats.errores++;
-            const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
-            job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
-            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
-          }
-          emitir();
-          continue;
-        }
-
-        if (genRes.status === 400 && genRes.data.msg === 'Guia ya existe') {
-          const guiaExistente = genRes.data.guia?.guiaObtenida;
-          if (!guiaExistente) {
-            stats.errores++;
-            job.enviar({ type: 'progress', status: 'error', docRef, error: 'Guia ya existe (sin datos)' });
-            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — Guia ya existe (sin datos)`);
-            emitir();
-            continue;
-          }
-
-          const guiaId = guiaExistente.NUMGUIASICM;
-          const link = guiaExistente.RESPUESTASICM || `http://sicm.gob.ve/g_4cguia.php?id_guia=${guiaId}`;
-          stats.yaExistian++;
-          console.log(`[${ts()}] [${job.id}] ${docRef}: Ya existe ID=${guiaId} estado=${guiaExistente.ESTATUS}`);
-
-          if (guiaExistente.ESTATUS === 'Aprobada') {
-            stats.aprobadas++;
-            stats.links.push({ link, serie, numero, guiaId });
-            job.enviar({ type: 'progress', status: 'existe-aprobada', docRef, guiaId });
-            emitir();
-            continue;
-          }
-
-          if (job.generateOnly) {
-            stats.links.push({ link, serie, numero, guiaId });
-            job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
-            emitir();
-            continue;
-          }
-
-          console.log(`[${ts()}] [${job.id}] ${docRef}: Aprobando guía existente ID=${guiaId}...`);
-          const aprRes = await withRetry(() =>
-            apiPost(`/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`),
-            { maxAttempts: 3, baseDelay: 2000, isRetryable: (err) => err.message?.includes('fetch') || err.message?.includes('timeout') }
-          );
-          if (aprRes.ok) {
-            stats.aprobadas++;
-            stats.links.push({ link, serie, numero, guiaId });
-            job.enviar({ type: 'progress', status: 'existe', docRef, guiaId });
-            console.log(`[${ts()}] [${job.id}] ${docRef}: Guía aprobada`);
-          } else {
-            stats.errores++;
-            const errMsg = `Aprobación: ${aprRes.data?.msg || aprRes.data?.error || ''}`;
-            job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
-            console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
-          }
-          emitir();
-          continue;
-        }
-
-        stats.errores++;
-        const errMsg = genRes.data?.msg || genRes.data?.error || `HTTP ${genRes.status}`;
-        job.enviar({ type: 'progress', status: 'error', docRef, error: errMsg });
-        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${errMsg}`);
-        emitir();
-      } catch (e) {
-        stats.errores++;
-        job.enviar({ type: 'progress', status: 'error', docRef, error: e.message });
-        console.error(`[${ts()}] [${job.id}] ${docRef}: ERROR — ${e.message}`);
-        emitir();
-      }
+      await conLockGuia(db, () =>
+        procesarFacturaManual(job, stats, docRef, serie, numero, obtenerEsperadoManual(mapaClientes, serie, numero))
+      );
     }
   }
 
