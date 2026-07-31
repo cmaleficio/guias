@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-07-31 — Integridad de guías: lock global + verificación pre-aprobación
+
+### Added
+- **Lock global cross-process** (`lock-guia.mjs`): tabla `locks` en SQLite serializa el ciclo completo generar → verificar → aprobar entre el dashboard, la generación manual y el CLI. TTL 180s con heartbeat cada 30s; el lock se roba si expira. Todo se ejecuta via `conLockGuia(db, fn)`.
+- **Verificación pre-aprobación** (`verificar-guia.mjs` + `extraerClienteDeGuia` en `pdf-utils.mjs`): antes de aprobar, se parsea la página de la guía SICM y se compara RIF/nombre del cliente contra la factura. Mitiga el bug SOAP del backend que mezcla datos de clientes en llamadas concurrentes.
+  - Coincide → aprobar; no coincide → `estatus_guia='error_guia'` con `[VERIFICACIÓN] ...` y anulación best-effort (`POST /api/guia/anular?idGuia=`); página ilegible → fail-open (aprobar con advertencia).
+- **Setting `verificar_guia_en_sicm`** (default `true`): checkbox en el panel ⚙ del dashboard, persistido en SQLite y expuesto en `GET/POST /api/dashboard/config`.
+- **Batch reusa PDFs locales** (`batch-guias.mjs`): facturas con `guia_id` + `pdf_listo=1` + archivo existente se reportan `REUSADA` sin tocar la API. Las guías nuevas se descargan a `output/pdfs/<key>.pdf` fuera del lock y se registran en la base via `registrarPdfLocal`.
+- **PDF combinado por defecto en batch**: `batch-guias.mjs` combina las guías generadas en `output/combinado_<fecha>.pdf` via `generarCombinadoLocal`; nuevo flag `--no-combine` lo desactiva (`--combine-pdf` queda como alias obsoleto).
+
+### Changed
+- **Guías serializadas globalmente**: `MAX_CONCURRENT_GUIAS` solo acota los workers del polling; la generación real se serializa en el lock compartido. `procesarGuia()` refactorizado a `generarYAprobarGuia()` y el batch manual a `procesarFacturaManual()`, ambos bajo el lock.
+- **Verificación de "Guía ya existe"**: en el polling también se verifica el cliente cuando el API responde que la guía ya existía y aún no estaba aprobada.
+- **Batch abre `data/facturas.db`** directamente (misma base del dashboard) para decidir reuso y registrar PDFs; `OUTPUT_DIR` ahora es relativo a `__dirname` del proyecto.
+- **Errores de lock tratados como transitorios**: se reintentan en vez de marcarse como error definitivo.
+
+### Fixed
+- Guías del dashboard y del batch ya no se generan de forma concurrente entre procesos, eliminando el riesgo de que el backend SOAP mezcle datos de clientes en guías nuevas.
+- Facturas ya procesadas por el batch no se regeneran ni se vuelven a aprobar al correr otro batch (reuso por PDF local).
+
 ## 2026-07-29 — Inicio migración a Python (fpatria_v2)
 
 ### Added

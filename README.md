@@ -83,9 +83,11 @@ Para generar guías de forma manual y puntual.
 
 ### Resultado
 
-- Cada factura pasa por: Pendiente → Generando → Generada → Aprobada
+- Cada factura pasa por: Pendiente → Generando → Generada → **Verificada** → Aprobada
+- Antes de aprobar, se compara el RIF/nombre del cliente de la guía SICM contra la factura (ver `verificar-guia.mjs`). Si hay discrepancia, no se aprueba y se intenta anular la guía.
 - Si está habilitado "Combinar en PDF", se genera un PDF combinado al final
 - Si "Abrir enlaces" está marcado, se abren las guías en el navegador
+- Todo el ciclo generar → verificar → aprobar se serializa con un lock global SQLite compartido con el dashboard y el CLI (ver `lock-guia.mjs`)
 
 ---
 
@@ -152,10 +154,11 @@ Junto al botón de Pausar/Activar hay un icono de engranaje que abre el panel de
 
 | Campo | Default | Rango | Descripción |
 |-------|---------|-------|-------------|
-| **Guías simultáneas** | 3 | 1-10 | Cuántas guías SICM se generan/aprueban en paralelo |
+| **Guías simultáneas** | 3 | 1-10 | Cuántas guías SICM se encolan en paralelo (igual se serializan en el lock global) |
 | **PDFs simultáneos** | 2 | 1-6 | Cuántos PDFs se generan al mismo tiempo |
 | **Intervalo de polling (ms)** | 10000 | 2000-60000 | Cada cuántos ms el dashboard revisa nuevas facturas |
 | **Retardo entre guías (ms)** | 500 | 0-5000 | Pausa entre cada guía para no saturar SICM/API |
+| **Verificar cliente en SICM** | ✔ | on/off | Compara el RIF del cliente en la guía SICM antes de aprobarla (desactivar solo para depurar) |
 
 Los cambios se persisten en SQLite y se cargan automáticamente al iniciar el servidor. El intervalo de polling se reinicia en caliente.
 
@@ -185,6 +188,34 @@ Los cambios se persisten en SQLite y se cargan automáticamente al iniciar el se
 
 ---
 
+## Modo 3: Batch CLI (`batch-guias.mjs`)
+
+Procesa un lote de facturas desde la terminal. Comparte la base SQLite con el dashboard (misma `data/facturas.db`), así que reutiliza guías y PDFs ya generados.
+
+```bash
+node batch-guias.mjs <facturas.txt> [opciones]
+```
+
+| Flag | Descripción |
+|------|-------------|
+| `--api-url` | URL de la API ICG (default `http://192.168.0.14:3020`) |
+| `--delay` | Pausa entre guías en ms (default 500) |
+| `--concurrency` | Workers de generación (default 3; igual se serializan en el lock global) |
+| `--generate-only` | Genera sin aprobar |
+| `--no-combine` | No genera el PDF combinado (por defecto sí se combina en `output/combinado_<fecha>.pdf`) |
+| `--no-open` | No abre el PDF combinado al final |
+| `--output-dir` | Directorio de salida (default `output/` relativo al proyecto) |
+
+### Comportamiento
+
+- **Reuso**: las facturas con `guia_id` + `pdf_listo` + archivo PDF existente se reportan como `REUSADA` sin tocar la API.
+- **Verificación**: las guías nuevas se verifican contra el cliente de la factura antes de aprobar (igual que el dashboard).
+- **Lock global**: el ciclo generar → verificar → aprobar se ejecuta bajo el mismo lock SQLite que el servicio; si el dashboard está generando, el CLI espera su turno (y viceversa).
+- **PDF local**: las guías nuevas se descargan a `output/pdfs/<key>.pdf` y se registran en la base, por lo que el dashboard las reutiliza.
+- `--combine-pdf` sigue aceptado como alias obsoleto de `--no-combine` (invertido).
+
+---
+
 ## Comportamiento del sistema
 
 ### Flujo automático (polling activo)
@@ -193,8 +224,19 @@ Los cambios se persisten en SQLite y se cargan automáticamente al iniciar el se
 Cada 10 segundos:
   1. Fetch facturas ZAVF de la API ICG
   2. Merge/actualizar estados en SQLite
-  3. Despachar guías pendientes (hasta 3 en paralelo)
+  3. Despachar guías pendientes (colas; generación serializada por lock global)
   4. Despachar PDFs pendientes (hasta 2 en paralelo)
+```
+
+### Flujo de una guía (generar → verificar → aprobar)
+
+```
+  1. Generar guía en SICM (POST /api/guia/generar, reintentos con backoff)
+  2. Verificar cliente: extraer RIF/nombre de la página SICM y comparar con la factura
+     - Coincide        → aprobar (POST /api/guia/aprobar)
+     - No coincide     → NO aprobar; marcar error_guia [VERIFICACIÓN]; anular guía (best-effort)
+     - Página ilegible → aprobar con advertencia (fail-open)
+  3. Todo lo anterior bajo conLockGuia() — un solo proceso a la vez
 ```
 
 ### Flujo con polling pausado
@@ -213,6 +255,7 @@ Cada 10 segundos:
 - **Guías**: hasta 10 intentos en auto-polling. En modo manual (job), 3 intentos con backoff exponencial (2s/4s/8s) usando `withRetry()`. Errores "SICM del cliente no encontrado" son permanentes (no reintentan).
 - **PDFs**: hasta 10 intentos en auto-polling. En modo combinado, `fetchPdfWithRetry()` con 5 intentos y 1s entre intentos. Los browsers Chromium se reutilizan via pool (máx 2 concurrentes).
 - **Delay entre guías**: 500ms default para no saturar SICM/API. Configurable via `--delay` en batch.
+- **Lock busy**: si el lock global está ocupado por el otro proceso, se espera hasta 10 minutos (robo tras 180s sin heartbeat) antes de fallar.
 - Los contadores se resetean al hacer clic en "Reintentar" o "Reintentar todos".
 
 ### Persistencia
@@ -231,7 +274,7 @@ Todo el estado se guarda en SQLite (`data/facturas.db`):
 | `GET` | `/` | Página de Generación Rápida |
 | `GET` | `/dashboard` | Dashboard automático |
 | `GET` | `/api/dashboard/config` | Configuración actual del sistema |
-| `POST` | `/api/dashboard/config` | Actualizar configuración `{ max_concurrent_guias, max_concurrent_pdfs, poll_interval_ms, delay_between_guias_ms }` |
+| `POST` | `/api/dashboard/config` | Actualizar configuración `{ max_concurrent_guias, max_concurrent_pdfs, poll_interval_ms, delay_between_guias_ms, verificar_guia_en_sicm }` |
 | `GET` | `/api/dashboard/facturas?estado=&q=` | JSON con facturas filtradas |
 | `GET` | `/api/dashboard/stats` | JSON con estadísticas |
 | `GET` | `/api/dashboard/polling` | Estado del polling + métricas colas |
@@ -258,8 +301,10 @@ Todo el estado se guarda en SQLite (`data/facturas.db`):
 | Archivo | Descripción |
 |---------|-------------|
 | `servicio-guias.mjs` | Servidor principal (todo el sistema) — web UI en puerto 9001 |
-| `batch-guias.mjs` | CLI batch processor con retry y delay |
+| `batch-guias.mjs` | CLI batch processor con retry, delay, reuso de PDFs y combinado por defecto |
 | `pdf-utils.mjs` | Generación de PDFs con pool de browsers Chromium |
+| `lock-guia.mjs` | Lock global cross-process (SQLite `locks`) que serializa generar→verificar→aprobar |
+| `verificar-guia.mjs` | Verificación pre-aprobación del cliente en la guía SICM |
 | `data/facturas.db` | Base de datos SQLite (estado persistente) |
 | `output/pdfs/` | PDFs individuales generados |
 | `output/` | PDFs combinados |
