@@ -1,4 +1,5 @@
 import fs, { writeFile, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -300,4 +301,79 @@ export async function generarCombinado(urls, outputDir, onProgress) {
   const result = { path: outputPath, total, succeeded: urlOkCount, failed: failures.length, failures: failures.map(f => f.ref) };
   if (emit) emit({ type: 'merge-done', ...result });
   return result;
+}
+
+export function parsearClienteDeTexto(texto) {
+  if (!texto || typeof texto !== 'string') return null;
+  const t = texto.toUpperCase();
+  const conEtiqueta = t.match(/(?:RIF|R\.I\.F)\s*[:\-]?\s*([JVEGP])\s*-?\s*(\d{7,8})\s*-?\s*(\d)/);
+  let rif = null;
+  if (conEtiqueta) {
+    rif = `${conEtiqueta[1]}${conEtiqueta[2]}${conEtiqueta[3]}`;
+  } else {
+    const general = t.match(/([JVEGP])\s*-?\s*(\d{7,8})\s*-?\s*(\d)/);
+    if (general) rif = `${general[1]}${general[2]}${general[3]}`;
+  }
+  if (!rif) return null;
+  let nombre = null;
+  const etiqueta =
+    t.match(/(?:RAZ[ÓO]N\s+SOCIAL|RAZON\s+SOCIAL)\s*[:\-]?\s*([^\n\r]{2,80})/) ||
+    t.match(/(?:CLIENTE|DESTINATARIO|CONSUMIDOR)\s*[:\-]?\s*([^\n\r]{2,80})/);
+  if (etiqueta) nombre = etiqueta[1].trim();
+  return { rif, nombre };
+}
+
+export async function extraerClienteDeGuia(url) {
+  const browser = await pdfPool.acquire();
+  let page;
+  try {
+    page = await conPagina(browser);
+    await page.goto(url, { waitUntil: 'networkidle0', timeout: 20000 });
+    const texto = await page.evaluate(() => document.body.innerText);
+    return parsearClienteDeTexto(texto);
+  } catch {
+    return null;
+  } finally {
+    if (page) await page.close().catch(() => {});
+    pdfPool.release(browser);
+  }
+}
+
+export async function generarCombinadoLocal(items, outputDir) {
+  await mkdir(outputDir, { recursive: true });
+  const total = items.length;
+  const timestamp = new Date().toISOString().replace(/[:.-]/g, '').slice(0, 14);
+  const pdfs = [];
+  const failures = [];
+  for (let i = 0; i < total; i++) {
+    const item = items[i];
+    if (item && item.pdfPath && existsSync(item.pdfPath)) {
+      pdfs.push(item.pdfPath);
+    } else {
+      failures.push({ index: i, url: (item && item.link) || '', ref: (item && (item.label || item.ref)) || `Guía ${i + 1}`, error: 'PDF local no disponible' });
+    }
+  }
+  const result = { path: null, total, succeeded: pdfs.length, failed: failures.length, failures };
+  if (total === 0) return result;
+
+  const listaHtml = await generarListaHtml(items, failures);
+  const tmpDir = join(outputDir, `temp-${timestamp}`);
+  await mkdir(tmpDir, { recursive: true });
+  const listaPath = join(tmpDir, '00-indice.pdf');
+  try {
+    await sicmHtmlToPdfFromHtml(listaHtml, listaPath);
+    pdfs.unshift(listaPath);
+  } catch (err) {
+    console.error('Error generando índice PDF:', err.message);
+  }
+
+  if (pdfs.length <= 1 && failures.length === total) {
+    try { await fs.rm(tmpDir, { recursive: true, force: true }); } catch { }
+    return result;
+  }
+
+  const outputPath = join(outputDir, `guias-${timestamp}-${pdfs.length - 1}.pdf`);
+  await combinarPdfs(pdfs, outputPath);
+  try { await fs.rm(tmpDir, { recursive: true, force: true }); } catch { }
+  return { ...result, path: outputPath };
 }
