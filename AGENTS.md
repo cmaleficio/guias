@@ -1,5 +1,9 @@
 # fpatria — agent instructions
 
+## OBLIGATORY: Graphify Knowledge Graph
+
+Always read the Graphify index before executing any coding tasks. Do not use shell commands to search for files. If the `graphify-out/` directory does not exist, install graphify (`pip install graphifyy`) and run it to map the entire project. This ensures you have a complete understanding of the project structure, communities, and relationships before making changes.
+
 ## What this is
 
 Integration between ICG (pharma distributor ERP) and Farma Patria (Venezuelan government SICM system). The project consists of root-level Node.js services that call an external API at `http://192.168.0.14:3020` for guide generation.
