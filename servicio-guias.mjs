@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
+import { conLockGuia } from './lock-guia.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -18,6 +19,7 @@ let jobCounter = 0;
 let MAX_CONCURRENT_GUIAS = 3;
 let MAX_CONCURRENT_PDFS = 2;
 let DELAY_BETWEEN_GUIAS_MS = 500;
+let VERIFICAR_GUIA_EN_SICM = true;
 
 // ─── Log Buffer ──────────────────────────────────────────
 const LOG_BUFFER_MAX = 500;
@@ -201,10 +203,11 @@ function cargarConfiguracion() {
   MAX_CONCURRENT_GUIAS = Number(dbGetConfig('max_concurrent_guias', 3));
   MAX_CONCURRENT_PDFS = Number(dbGetConfig('max_concurrent_pdfs', 2));
   DELAY_BETWEEN_GUIAS_MS = Number(dbGetConfig('delay_between_guias_ms', 500));
+  VERIFICAR_GUIA_EN_SICM = dbGetConfig('verificar_guia_en_sicm', true) !== false;
   if (!process.env.POLL_INTERVAL) {
     POLL_INTERVAL = Number(dbGetConfig('poll_interval_ms', 10000));
   }
-  console.log(`[config] Cargada: guias=${MAX_CONCURRENT_GUIAS} pdfs=${MAX_CONCURRENT_PDFS} delay=${DELAY_BETWEEN_GUIAS_MS}ms poll=${POLL_INTERVAL}ms`);
+  console.log(`[config] Cargada: guias=${MAX_CONCURRENT_GUIAS} pdfs=${MAX_CONCURRENT_PDFS} delay=${DELAY_BETWEEN_GUIAS_MS}ms poll=${POLL_INTERVAL}ms verificar=${VERIFICAR_GUIA_EN_SICM}`);
 }
 
 const reconciliarPdfs = () => {
@@ -293,6 +296,99 @@ function proseguirSiguientePdf() {
   }
 }
 
+const obtenerVerificador = async () => {
+  const mod = await import('./verificar-guia.mjs');
+  return mod.verificarGuiaEnSicm;
+};
+
+async function verificarGuiaSiAplica(link, rifEsperado, nombreEsperado) {
+  if (!VERIFICAR_GUIA_EN_SICM) return null;
+  try {
+    const verificar = await obtenerVerificador();
+    return await verificar({ link, rifEsperado, nombreEsperado });
+  } catch (err) {
+    console.warn(`[${ts()}] Verificación no disponible: ${err.message}`);
+    return { resultado: 'no_verificable', motivo: err.message };
+  }
+}
+
+async function anularGuiaBestEffort(guiaId) {
+  try {
+    const r = await fetch(`${API_URL}/api/guia/anular?idGuia=${encodeURIComponent(guiaId)}`, { method: 'POST', signal: AbortSignal.timeout(30000) });
+    if (r.ok) console.log(`[${ts()}] Guía ${guiaId} anulada (verificación fallida)`);
+    else console.warn(`[${ts()}] Anulación best-effort: HTTP ${r.status}`);
+  } catch (e) {
+    console.warn(`[${ts()}] Anulación best-effort falló: ${e.message}`);
+  }
+}
+
+async function generarYAprobarGuia(entry) {
+  const key = entry.key;
+  const res = await fetch(`${API_URL}/api/guia/generar?serie=${encodeURIComponent(entry.serie)}&numero=${encodeURIComponent(entry.numero)}&tipoDoc=F`, {
+    method: 'POST', signal: AbortSignal.timeout(30000),
+  });
+  const data = await res.json();
+
+  if (res.ok) {
+    const guiaId = data.guia;
+    const link = data.link;
+    db.prepare('UPDATE facturas SET guia_id = ?, link_sicm = ?, estatus_guia = ?, intentos_guia = 0, ultimo_error_guia = NULL, actualizada = ? WHERE key = ?').run(guiaId, link, 'generada', new Date().toISOString(), key);
+    console.log(`[${ts()}] [auto-guia] ${key}: Creada ID=${guiaId}`);
+
+    const verificacion = await verificarGuiaSiAplica(link, entry.rif, entry.cliente);
+    if (verificacion && verificacion.resultado === 'mismatch') {
+      console.error(`[${ts()}] [auto-guia] ${key}: VERIFICACIÓN FALLÓ — ${verificacion.motivo}`);
+      await anularGuiaBestEffort(guiaId);
+      db.prepare('UPDATE facturas SET estatus_guia = ?, ultimo_error_guia = ?, actualizada = ? WHERE key = ?').run('error_guia', `[VERIFICACIÓN] ${verificacion.motivo}`, new Date().toISOString(), key);
+      return { tipo: 'error', key };
+    }
+
+    try {
+      await fetch(`${API_URL}/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`, { method: 'POST', signal: AbortSignal.timeout(30000) });
+      db.prepare('UPDATE facturas SET estatus_guia = ? WHERE key = ?').run('aprobada', key);
+      console.log(`[${ts()}] [auto-guia] ${key}: Aprobada`);
+    } catch (aprErr) {
+      console.warn(`[${ts()}] [auto-guia] ${key}: Aprobación falló — ${aprErr.message}`);
+    }
+    return { tipo: 'ok', key };
+  }
+
+  if (res.status === 400 && data.msg === 'Guia ya existe') {
+    const existente = data.guia?.guiaObtenida;
+    if (existente) {
+      const estado = existente.ESTATUS === 'Aprobada' ? 'aprobada' : 'generada';
+      db.prepare('UPDATE facturas SET guia_id = ?, link_sicm = ?, estatus_guia = ?, intentos_guia = 0, ultimo_error_guia = NULL, actualizada = ? WHERE key = ?').run(existente.NUMGUIASICM, existente.RESPUESTASICM, estado, new Date().toISOString(), key);
+      console.log(`[${ts()}] [auto-guia] ${key}: Ya existe ID=${existente.NUMGUIASICM} estado=${existente.ESTATUS}`);
+      if (estado !== 'aprobada') {
+        const verificacion = await verificarGuiaSiAplica(existente.RESPUESTASICM, entry.rif, entry.cliente);
+        if (verificacion && verificacion.resultado === 'mismatch') {
+          console.error(`[${ts()}] [auto-guia] ${key}: VERIFICACIÓN FALLÓ — ${verificacion.motivo}`);
+          await anularGuiaBestEffort(existente.NUMGUIASICM);
+          db.prepare('UPDATE facturas SET estatus_guia = ?, ultimo_error_guia = ?, actualizada = ? WHERE key = ?').run('error_guia', `[VERIFICACIÓN] ${verificacion.motivo}`, new Date().toISOString(), key);
+          return { tipo: 'error', key };
+        }
+        try {
+          await fetch(`${API_URL}/api/guia/aprobar?idGuia=${encodeURIComponent(existente.NUMGUIASICM)}`, { method: 'POST', signal: AbortSignal.timeout(30000) });
+          db.prepare('UPDATE facturas SET estatus_guia = ? WHERE key = ?').run('aprobada', key);
+          console.log(`[${ts()}] [auto-guia] ${key}: Aprobada (existente)`);
+        } catch (aprErr) {
+          console.warn(`[${ts()}] [auto-guia] ${key}: Aprobación falló — ${aprErr.message}`);
+        }
+      }
+      return { tipo: 'ok', key };
+    }
+    throw new Error('Guia ya existe (sin datos)');
+  }
+
+  const errMsg = data.msg || data.error || `HTTP ${res.status}`;
+  if (errMsg.includes('SICM del cliente no encontrado') || errMsg.includes('no encontrado')) {
+    db.prepare('UPDATE facturas SET estatus_guia = ?, ultimo_error_guia = ?, actualizada = ? WHERE key = ?').run('error_guia', errMsg, new Date().toISOString(), key);
+    console.error(`[${ts()}] [auto-guia] ${key}: PERMANENTE — ${errMsg}`);
+    return { tipo: 'error', key };
+  }
+  throw new Error(errMsg);
+}
+
 async function procesarGuia(entry) {
   const key = entry.key;
   const intentoActual = entry.intentos_guia;
@@ -301,58 +397,17 @@ async function procesarGuia(entry) {
   console.log(`[${ts()}] [auto-guia] ${key}: Intento ${intentoActual}/${maxIntentos}`);
 
   try {
-    const res = await fetch(`${API_URL}/api/guia/generar?serie=${encodeURIComponent(entry.serie)}&numero=${encodeURIComponent(entry.numero)}&tipoDoc=F`, {
-      method: 'POST', signal: AbortSignal.timeout(30000),
-    });
-    const data = await res.json();
-
-    if (res.ok) {
-      const guiaId = data.guia;
-      const link = data.link;
-      db.prepare('UPDATE facturas SET guia_id = ?, link_sicm = ?, estatus_guia = ?, intentos_guia = 0, ultimo_error_guia = NULL, actualizada = ? WHERE key = ?').run(guiaId, link, 'generada', new Date().toISOString(), key);
-      console.log(`[${ts()}] [auto-guia] ${key}: Creada ID=${guiaId}`);
-
-      try {
-        await fetch(`${API_URL}/api/guia/aprobar?idGuia=${encodeURIComponent(guiaId)}`, { method: 'POST', signal: AbortSignal.timeout(30000) });
-        db.prepare('UPDATE facturas SET estatus_guia = ? WHERE key = ?').run('aprobada', key);
-        console.log(`[${ts()}] [auto-guia] ${key}: Aprobada`);
-      } catch (aprErr) {
-        console.warn(`[${ts()}] [auto-guia] ${key}: Aprobación falló — ${aprErr.message}`);
-      }
-
+    const resultado = await conLockGuia(db, () => generarYAprobarGuia(entry));
+    if (resultado && resultado.tipo === 'ok') {
       const updated = dbGetFactura(key);
       programarProcesamientoPdf(updated);
-      return;
     }
-
-    if (res.status === 400 && data.msg === 'Guia ya existe') {
-      const existente = data.guia?.guiaObtenida;
-      if (existente) {
-        const estado = existente.ESTATUS === 'Aprobada' ? 'aprobada' : 'generada';
-        db.prepare('UPDATE facturas SET guia_id = ?, link_sicm = ?, estatus_guia = ?, intentos_guia = 0, ultimo_error_guia = NULL, actualizada = ? WHERE key = ?').run(existente.NUMGUIASICM, existente.RESPUESTASICM, estado, new Date().toISOString(), key);
-        console.log(`[${ts()}] [auto-guia] ${key}: Ya existe ID=${existente.NUMGUIASICM} estado=${existente.ESTATUS}`);
-        const updated = dbGetFactura(key);
-        programarProcesamientoPdf(updated);
-        return;
-      }
-      throw new Error('Guia ya existe (sin datos)');
-    }
-
-    const errMsg = data.msg || data.error || `HTTP ${res.status}`;
-
-    // Permanent errors — no tiene sentido reintentar
-    if (errMsg.includes('SICM del cliente no encontrado') || errMsg.includes('no encontrado')) {
-      db.prepare('UPDATE facturas SET estatus_guia = ?, ultimo_error_guia = ?, actualizada = ? WHERE key = ?').run('error_guia', errMsg, new Date().toISOString(), key);
-      console.error(`[${ts()}] [auto-guia] ${key}: PERMANENTE — ${errMsg}`);
-      return;
-    }
-
-    throw new Error(errMsg);
   } catch (err) {
     db.prepare('UPDATE facturas SET ultimo_error_guia = ?, actualizada = ? WHERE key = ?').run(err.message, new Date().toISOString(), key);
     console.error(`[${ts()}] [auto-guia] ${key}: ${err.message} (${intentoActual}/${maxIntentos})`);
 
-    const isTransient = err.name === 'AbortError' || err.message.includes('fetch') || err.message.includes('network') || err.message.includes('timeout');
+    const esErrorLock = err.message.includes('lock');
+    const isTransient = err.name === 'AbortError' || err.message.includes('fetch') || err.message.includes('network') || err.message.includes('timeout') || esErrorLock;
     if (intentoActual >= maxIntentos) {
       db.prepare('UPDATE facturas SET estatus_guia = ? WHERE key = ?').run('error_guia', key);
       console.error(`[${ts()}] [auto-guia] ${key}: ERROR DEFINITIVO — ${err.message}`);
@@ -979,6 +1034,11 @@ function servirDashboard(res) {
         <input type="number" id="cfgDelay" min="0" max="5000" step="100" style="width:100%;padding:8px 10px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem">
         <div class="hint">Pausa entre cada gu&iacute;a para no saturar SICM/API (0-5000)</div>
       </div>
+      <div class="field">
+        <label for="cfgVerificar">Verificar cliente en SICM</label>
+        <input type="checkbox" id="cfgVerificar" style="width:auto;height:18px;margin-top:6px">
+        <div class="hint">Compara el RIF del cliente en la gu&iacute;a antes de aprobarla</div>
+      </div>
     </div>
     <div style="margin-top:12px;display:flex;gap:8px">
       <button class="btn btn-primary" onclick="saveConfig()">Guardar</button>
@@ -1160,6 +1220,7 @@ async function fetchConfig() {
     document.getElementById('cfgPdfs').value = data.max_concurrent_pdfs;
     document.getElementById('cfgPoll').value = data.poll_interval_ms;
     document.getElementById('cfgDelay').value = data.delay_between_guias_ms;
+    document.getElementById('cfgVerificar').checked = !!data.verificar_guia_en_sicm;
   } catch {}
 }
 
@@ -1169,6 +1230,7 @@ async function saveConfig() {
     max_concurrent_pdfs: Math.max(1, Math.min(6, parseInt(document.getElementById('cfgPdfs').value) || 2)),
     poll_interval_ms: Math.max(2000, Math.min(60000, parseInt(document.getElementById('cfgPoll').value) || 10000)),
     delay_between_guias_ms: Math.max(0, Math.min(5000, parseInt(document.getElementById('cfgDelay').value) || 500)),
+    verificar_guia_en_sicm: document.getElementById('cfgVerificar').checked,
   };
   try {
     const res = await fetch('/api/dashboard/config', {
@@ -1742,6 +1804,7 @@ const server = http.createServer((req, res) => {
       max_concurrent_pdfs: MAX_CONCURRENT_PDFS,
       poll_interval_ms: POLL_INTERVAL,
       delay_between_guias_ms: DELAY_BETWEEN_GUIAS_MS,
+      verificar_guia_en_sicm: VERIFICAR_GUIA_EN_SICM,
     }));
     return;
   }
@@ -1763,6 +1826,10 @@ const server = http.createServer((req, res) => {
         if (data.delay_between_guias_ms !== undefined) {
           DELAY_BETWEEN_GUIAS_MS = Math.max(0, Math.min(5000, Number(data.delay_between_guias_ms)));
           dbSetConfig('delay_between_guias_ms', DELAY_BETWEEN_GUIAS_MS);
+        }
+        if (data.verificar_guia_en_sicm !== undefined) {
+          VERIFICAR_GUIA_EN_SICM = Boolean(data.verificar_guia_en_sicm);
+          dbSetConfig('verificar_guia_en_sicm', VERIFICAR_GUIA_EN_SICM);
         }
         if (data.poll_interval_ms !== undefined && !process.env.POLL_INTERVAL) {
           const newInterval = Math.max(2000, Math.min(60000, Number(data.poll_interval_ms)));
